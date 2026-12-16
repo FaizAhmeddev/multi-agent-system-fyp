@@ -1,0 +1,61 @@
+"""Characterization: deterministic (keyword) routing in Orchestrator/orchestrator_brain.py.
+
+The LLM router (detect_intent_llm / plan_orchestrator_request) is NOT covered here:
+it needs a live model. These tests pin the keyword fallback, which is what runs when
+"Use LLM for intent routing" is off or the LLM is unavailable.
+"""
+import pytest
+
+from Orchestrator import orchestrator_brain as ob
+
+
+@pytest.mark.parametrize(
+    "prompt, expected",
+    [
+        ("My laptop won't connect to WiFi, create an IT ticket", ["it_support"]),
+        ("My laptop cannot connect to office wifi, raise a complaint.", ["it_support"]),
+        ("Generate interview questions for a senior Python developer", ["hr"]),
+        ("Analyze these expenses and highlight the top 5 costs: Travel - 4500", ["finance"]),
+        ("Search Google Drive for the onboarding policy PDF", ["documents"]),
+        ("Fetch the latest 10 candidate emails", ["hr_gmail"]),
+        ("Send a welcome email to ali@example.com - start Monday as Software Engineer", ["email"]),
+        ("Add Ayesha Khan, Accounts Officer, salary 150000 PKR, starts 1 December.", ["finance"]),
+        ("What can you do?", ["general"]),
+        ("hello", ["general"]),
+        ("xyzzy", ["general"]),
+    ],
+)
+def test_keyword_routing(prompt, expected):
+    assert ob.detect_intent(prompt) == expected
+
+
+# Retired in Phase 3: test_payroll_question_routes_to_hr_not_finance and test_no_calendar_agent_exists.
+# The legacy keyword router is replaced by the AgentsMind orchestrator; the same prompts are
+# now pinned in tests/assistant/test_orchestrator_and_agents.py::test_routing (payroll -> finance,
+# scheduling -> calendar). The legacy router is deleted with the Streamlit UI in Phase 4.
+
+
+def test_unmatched_requests_fall_back_to_general():
+    assert ob.detect_intent("Am I free Friday afternoon?") == ["general"]
+    assert ob.detect_intent("Delete Ahmed") == ["general"]
+
+
+def test_numbered_task_split():
+    assert ob._split_numbered_tasks("1. a thing 2. b thing 3. c") == ["a thing", "b thing", "c"]
+    assert ob._split_numbered_tasks("just one task") == []
+
+
+def test_agent_slug_normalization():
+    assert ob.normalize_agent_slug("Google Drive") == "documents"
+    assert ob.normalize_agent_slug("IT") == "it_support"
+    assert ob.normalize_agent_list(["IT", "bogus", "it_support"]) == ["it_support"]
+    assert ob.normalize_agent_list([]) == ["general"]
+
+
+def test_each_caller_gets_its_own_orchestrator():
+    """Flipped in Phase 1b (was test_orchestrator_is_a_process_wide_singleton_with_per_request_state)."""
+    assert not hasattr(ob, "orchestrator")
+    a, b = ob.new_orchestrator(), ob.new_orchestrator()
+    assert a is not b
+    a._agent_tasks["hr"] = "x"
+    assert b._agent_tasks == {}
