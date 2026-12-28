@@ -24,18 +24,22 @@ Intent = Literal[
     "payroll_run", "compliance", "task_update", "report",
     "sheet_where", "sheet_query", "sheet_register",
     "employee_lookup", "policy", "cv_find", "candidate_emails", "email_candidates",
+    "hire_onboard", "onboarding_summary",
 ]
 HR_ONLY = {"screen", "create_job", "job_description", "interview_questions", "offer_letter", "contract",
            "welcome_letter", "conduct_letter", "experience_letter", "resignation_acceptance", "onboard",
            "induction_plan", "separation", "final_settlement", "attendance_mark", "attendance_import", "leave_decide",
            "payroll_run", "compliance", "task_update", "report", "sheet_where", "sheet_query", "sheet_register",
-           "employee_lookup", "cv_find", "candidate_emails", "email_candidates"}
+           "employee_lookup", "cv_find", "candidate_emails", "email_candidates", "hire_onboard",
+           "onboarding_summary"}
 
-ROLE_NOUNS = (r"(?:developer|engineer|designer|analyst|manager|accountant|officer|executive|intern|specialist|"
+ROLE_NOUNS = (r"(?:developer|dev|engineer|designer|analyst|manager|accountant|officer|executive|intern|specialist|"
               r"consultant|programmer|architect|administrator|assistant|associate|lead|tester|scientist)")
 ROLE_RE = re.compile(r"\b([A-Za-z+#.]+(?:\s+[A-Za-z+#.]+)?\s+" + ROLE_NOUNS + r")s?\b", re.I)
 # Checked before the model: requests whose wording leaves no doubt.
 STRONG: list[tuple[str, str]] = [
+    ("onboarding_summary", r"\bonboarding summary\b|\bsummary of (?:the |their )?onboarding\b"),
+    ("hire_onboard", r"\b(select|shortlist|pick|choose|hire|recruit)\b[\s\S]{0,300}\bonboard(?:ing)?\b"),
     ("cv_find", r"\b(find|get|show|open|fetch|locate|pull|search|look for)\b.{0,20}\b[a-z]+'s\s+(cv|resume)\b|"
                 r"\b(find|get|show|open|fetch|locate|pull|search for)\b.{0,10}\b(the\s+)?(cv|resume)\s+of\s+[a-z]+"),
     ("candidate_emails", r"\b(fetch|show|list|get|read|open)\b.{0,25}\b(candidates?|applicants?|job applications?|cvs?)"
@@ -136,9 +140,27 @@ class HRParse(BaseModel):
     item: str = Field(default="", max_length=120, description="checklist item mentioned")
 
 
+# "find 5 best python dev from email", "Find any C# Developer is available or not": a search for candidates.
+CV_SEARCH = re.compile(r"\b(find|search|look(?:ing)?\s+for|get|select|pick|choose|shortlist|any|need|want|hire|show|"
+                       r"give\s+me)\b[^.?!]{0,50}?\b" + ROLE_NOUNS + r"s?\b[^.?!]{0,60}?\b(e-?mails?|inbox|gmail|"
+                       r"mailbox|mails?|cvs?|resumes?|available|availability|applications?|applied|candidates?)\b", re.I)
+
+
+def wants_cv_search(text: str) -> bool:
+    """A search for candidates of a role, not a person's email address ("find the manager's email address")."""
+    m = CV_SEARCH.search(text)
+    if not m:
+        return False
+    hit = m.group(0).lower()
+    return not re.search(r"'s\b|\baddress(?:es)?\b|\bsend\b|\bto\s+the\b", hit)
+
+
 def strong_intent(text: str) -> str | None:
     t = text.lower()
-    return next((i for i, rx in STRONG if re.search(rx, t)), None)
+    sure = next((i for i, rx in STRONG if re.search(rx, t)), None)
+    if sure is None and wants_cv_search(text):
+        return "screen"
+    return sure
 
 
 def rule_intent(text: str) -> str:

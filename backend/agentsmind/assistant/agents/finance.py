@@ -79,17 +79,42 @@ class FinanceAgent(Agent):
     title = "Finance agent"
     roles = frozenset({"finance"})
     examples = ("What is the total monthly payroll?", "Find Ahmed Raza", "Show unpaid payments for October",
-                "Change Ahmed Raza's salary to 150,000", "Delete the record for Ahmed Raza")
+                "Change Ahmed Raza's salary to 150,000", "Delete the record for Ahmed Raza",
+                "IT needs 3 monitors, about 45,000 each", "Bilal wants a 60,000 advance over 6 months",
+                "Make an invoice for Client X, 200,000 plus 18% sales tax",
+                "Make salary certificates for all employees for tax year 2027")
+
+    def permits(self, ctx: Ctx, text: str = "") -> bool:
+        """Finance staff use everything; every member of staff may raise and follow their purchase requests."""
+        from .fin_ops import HR_INTENTS, STAFF_INTENTS, intent_of
+
+        if ctx.user.has(*self.roles):
+            return True
+        want = intent_of(text) if text else None
+        return want in STAFF_INTENTS or (want in HR_INTENTS and ctx.user.has("hr"))
+
+    def staff_menu(self, ctx: Ctx) -> tuple[str, tuple[str, ...]] | None:
+        return "Purchase requests", ("IT needs 3 monitors, about 45,000 each", "Show my purchase requests")
 
     def score(self, text: str) -> float:
+        from .fin_ops import owns
+
+        if owns(text):
+            return 10.0
         t = text.lower()
         return sum(1.0 for w in FIN_WORDS if re.search(rf"\b{re.escape(w)}\b", t))
 
     def understand(self, ctx: Ctx, state: State) -> State:
+        from .fin_ops import intent_of
+
         text = state["text"]
+        prev = state.get("slots") or {}
+        ops = prev.get("intent") if prev.get("ops") else intent_of(text)
+        if ops:
+            return {"intent": ops, "slots": {**prev, "intent": ops, "ops": True}}
         t = text.lower()
         intent = _intent(t)
-        slots: dict[str, Any] = dict(state.get("slots") or {}, intent=intent)
+        slots: dict[str, Any] = dict(prev, intent=intent)
         if intent in ("delete", "update", "search"):
             slots["name"] = _name(text) or slots.get("name")
             if not slots["name"]:
@@ -161,6 +186,11 @@ class FinanceAgent(Agent):
     def gather(self, ctx: Ctx, state: State) -> State:
         s = state["slots"]
         intent = s["intent"]
+        if s.get("ops"):
+            from .documents import _pass
+            from .fin_ops import handle
+
+            return _pass(handle(ctx, intent, state["text"], s), s)
         if intent == "summary":
             d = self.read_or_raise(ctx, "finance_summary", {})
             pay = "; ".join(f"{c['currency']} {c['total_monthly_payroll']} for {c['active_people']} active people"

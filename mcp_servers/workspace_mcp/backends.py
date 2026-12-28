@@ -220,6 +220,7 @@ class SandboxDrive:
 
     def __init__(self):
         self.root = (_sandbox_root() / "drive").resolve()
+        self.filed = filed_root()  # documents AgentsMind filed (auto-filing): kept in data/, not in the repo
 
     @staticmethod
     def _id(rel: str) -> str:
@@ -227,10 +228,13 @@ class SandboxDrive:
 
     def _all(self) -> list[tuple[FileInfo, Path]]:
         out = []
-        for p in sorted(self.root.rglob("*")):
+        paths = [(self.root, p) for p in sorted(self.root.rglob("*"))]
+        if self.filed.is_dir():
+            paths += [(self.filed, p) for p in sorted(self.filed.rglob("*"))]
+        for root, p in paths:
             if not p.is_file():
                 continue
-            rel = p.relative_to(self.root).as_posix()
+            rel = p.relative_to(root).as_posix()
             mime = mimetypes.guess_type(p.name)[0] or ("text/markdown" if p.suffix == ".md" else "text/plain")
             st = p.stat()
             out.append((FileInfo(id=self._id(rel), name=p.name, mime_type=mime, size=st.st_size, path=rel,
@@ -262,11 +266,60 @@ class SandboxDrive:
             if f.id == file_id:
                 if p.suffix.lower() == ".pdf":
                     raw, how = _pdf_text(p.read_bytes()), "pdf"
+                elif p.suffix.lower() in (".docx", ".xlsx", ".xlsm", ".pptx"):
+                    from .extract import ExtractError, text_of
+
+                    try:
+                        raw, how = text_of(p.read_bytes(), p.name)
+                    except ExtractError as exc:
+                        raise WorkspaceError(str(exc)) from exc
                 else:
                     raw, how = p.read_text(encoding="utf-8", errors="replace"), "text"
                 text, cut = _truncate(raw)
                 return FileText(file=f, text=text, truncated=cut, extracted_from=how)
         raise WorkspaceError(f"File {file_id} was not found.")
+
+
+def filed_root() -> Path:
+    return (Path(os.environ.get("WORKSPACE_DATA_DIR") or REPO_ROOT / "data") / "drive_filed").resolve()
+
+
+SAFE_PART = re.compile(r"[^A-Za-z0-9 _.()&,\-]+")
+
+
+def clean_folder(folder: str) -> list[str]:
+    """'HR/Employee Documents/Sara Khan' -> its parts, each made safe for a folder name."""
+    parts = [SAFE_PART.sub("", p).strip(" .") for p in re.split(r"[/\\]+", folder or "")]
+    parts = [p[:80] for p in parts if p and p not in (".", "..")]
+    if not parts:
+        raise WorkspaceError("Give the Drive folder to file the document in.")
+    return parts[:6]
+
+
+def clean_name(name: str) -> str:
+    n = SAFE_PART.sub("", Path(name or "").name).strip(" .")[:150]
+    if not n:
+        raise WorkspaceError("The file needs a name.")
+    return n
+
+
+def sandbox_save(src: Path, folder: str, name: str) -> dict:
+    """File a copy in the sandbox Drive (data/drive_filed/<folder>/<name>); a different file never overwrites."""
+    import shutil
+
+    parts, name = clean_folder(folder), clean_name(name)
+    root = filed_root()
+    dest_dir = root.joinpath(*parts)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / name
+    n = 2
+    while dest.exists() and dest.read_bytes() != src.read_bytes():
+        dest = dest_dir / f"{Path(name).stem} ({n}){Path(name).suffix}"
+        n += 1
+    if not dest.exists():
+        shutil.copyfile(src, dest)
+    rel = dest.relative_to(root).as_posix()
+    return {"id": SandboxDrive._id(rel), "name": dest.name, "path": rel, "web_link": None}
 
 
 # ---------------------------------------------------------------------------- google
@@ -384,6 +437,23 @@ class GoogleMail:
 
 
 DRIVE_FIELDS = "nextPageToken, files(id, name, mimeType, modifiedTime, size, webViewLink)"
+FOLDER_MIME = "application/vnd.google-apps.folder"
+from .extract import OFFICE_MIMES  # noqa: E402  (Word, Excel and PowerPoint files are downloaded and read)
+
+KIND_LABELS = {"application/pdf": "a PDF", "application/vnd.google-apps.document": "a Google Doc",
+               "application/vnd.google-apps.spreadsheet": "a Google Sheet",
+               "application/vnd.google-apps.presentation": "Google Slides", FOLDER_MIME: "a folder",
+               "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "a Word document",
+               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "an Excel workbook",
+               "application/vnd.openxmlformats-officedocument.presentationml.presentation": "a PowerPoint file",
+               "application/msword": "an old Word (.doc) file", "application/vnd.ms-excel": "an old Excel (.xls) file",
+               "image/jpeg": "an image", "image/png": "an image", "application/zip": "a zip archive"}
+
+
+def _kind_label(mime: str) -> str:
+    return KIND_LABELS.get(mime, "an image" if mime.startswith("image/") else (mime or "an unknown type"))
+
+
 EXPORTABLE = {"application/vnd.google-apps.document": "text/plain",
               "application/vnd.google-apps.spreadsheet": "text/csv",
               "application/vnd.google-apps.presentation": "text/plain"}
@@ -424,6 +494,24 @@ class GoogleDrive:
         meta = _exec(self.svc.files().get(fileId=file_id, fields="id, name, mimeType, modifiedTime, size, webViewLink"),
                      read=True, what="Drive")
         f = self._f(meta)
+        if f.mime_type == FOLDER_MIME:  # reading a folder shows what is in it
+            items, more = self.list(file_id, 100, None)
+            lines = [f"Folder '{f.name}' contains {len(items)}{'+' if more else ''} item(s):"]
+            lines += [f"- {x.name} ({'folder' if x.mime_type == FOLDER_MIME else _kind_label(x.mime_type)}, id "
+                      f"{x.id})" for x in items]
+            return FileText(file=f, text="\n".join(lines), truncated=bool(more), extracted_from="folder")
+        if f.mime_type in OFFICE_MIMES:
+            from .extract import ExtractError, text_of
+
+            if f.size and f.size > 20 * 1024 * 1024:
+                raise WorkspaceError("That file is larger than 20 MB; open it in Drive instead.")
+            data = _exec(self.svc.files().get_media(fileId=file_id), read=True, what="Drive download")
+            try:
+                raw, how = text_of(data, f.name, f.mime_type)
+            except ExtractError as exc:
+                raise WorkspaceError(str(exc)) from exc
+            text, cut = _truncate(raw)
+            return FileText(file=f, text=text, truncated=cut, extracted_from=how)
         if f.mime_type in EXPORTABLE:
             data, how = _exec(self.svc.files().export(fileId=file_id, mimeType=EXPORTABLE[f.mime_type]), read=True,
                               what="Drive export"), "export"
@@ -433,7 +521,8 @@ class GoogleDrive:
                 raise WorkspaceError("That file is larger than 20 MB; open it in Drive instead.")
             data, how = _exec(self.svc.files().get_media(fileId=file_id), read=True, what="Drive download"), "download"
         else:
-            raise WorkspaceError(f"AgentsMind can read text, PDF and Google Docs files; this one is {f.mime_type}.")
+            raise WorkspaceError(f"AgentsMind can read Google Docs, Sheets and Slides, PDF, Word, Excel, PowerPoint and "
+                                 f"text files; '{f.name}' is {_kind_label(f.mime_type)}. Open it in Drive instead.")
         if f.mime_type == "application/pdf":
             text, how = _pdf_text(data), "pdf"
         else:

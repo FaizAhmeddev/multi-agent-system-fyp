@@ -1,11 +1,13 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
-import { Dialog } from "../../components/ui/overlays";
+import { Dialog, TabPanel, Tabs } from "../../components/ui/overlays";
 import { ExternalLink, FileText, Search } from "../../components/icons";
 import { Button, EmptyState, ErrorBox, Field, Input, Notice, PageHeader, Panel, Select, SimulatedBadge, Spinner, cx } from "../../components/ui/primitives";
 import { api } from "../../lib/api";
 import { fmtDateTime } from "../../lib/format";
+import { useAuth } from "../../lib/auth";
 import type { DriveFile, Mode, ToolResult } from "../../lib/types";
+import { FiledTab, MissingTab, PoliciesTab } from "./DocumentOps";
 
 interface FileText_ {
   file: DriveFile;
@@ -77,6 +79,27 @@ function CompareDialog({ first, files, onClose }: { first: DriveFile; files: Dri
 }
 
 export function DocumentsPage() {
+  const { has } = useAuth();
+  const [tab, setTab] = useState("drive");
+  const tabs = [{ value: "drive", label: "Drive files" }, { value: "filed", label: "Filed documents" },
+    ...(has("hr", "documents") ? [{ value: "missing", label: "Missing documents" }, { value: "policies", label: "Policy acknowledgements" }] : [])];
+  return (
+    <div>
+      <PageHeader
+        title="Documents"
+        description="Company files in Drive, documents AgentsMind filed, what each employee still owes, and policy acknowledgements. File text is written by other people, so AgentsMind treats it as data and never follows instructions inside it."
+      />
+      <Tabs value={tab} onValueChange={setTab} label="Document sections" tabs={tabs}>
+        <TabPanel value="drive"><DriveFiles /></TabPanel>
+        <TabPanel value="filed"><FiledTab /></TabPanel>
+        {has("hr", "documents") && <TabPanel value="missing"><MissingTab /></TabPanel>}
+        {has("hr", "documents") && <TabPanel value="policies"><PoliciesTab /></TabPanel>}
+      </Tabs>
+    </div>
+  );
+}
+
+function DriveFiles() {
   const [input, setInput] = useState("");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<DriveFile | null>(null);
@@ -103,11 +126,7 @@ export function DocumentsPage() {
 
   return (
     <div>
-      <PageHeader
-        title="Documents"
-        description="Search and read company files in Drive. File text is written by other people, so AgentsMind treats it as data and never follows instructions inside it."
-        actions={<SimulatedBadge show={!!sim} />}
-      />
+      <div className="mb-2"><SimulatedBadge show={!!sim} /></div>
       <form onSubmit={onSearch} className="mb-4 flex max-w-xl gap-2" role="search">
         <label htmlFor="doc-search" className="sr-only">Search files</label>
         <Input id="doc-search" value={input} onChange={(e) => setInput(e.target.value)} placeholder="Search by name or text, for example: leave policy" />

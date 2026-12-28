@@ -6,6 +6,7 @@ import { api } from "../../lib/api";
 import { fmtDate } from "../../lib/format";
 import type { HROverview } from "../../lib/types";
 import { StatusBadge, useAsk } from "./common";
+import { FiledTab, MissingTab, PoliciesTab } from "../documents/DocumentOps";
 import { EmployeesTab } from "./Employees";
 import { LettersTab, PayrollTab, ReportsTab } from "./Operations";
 import { RecruitmentTab } from "./Recruitment";
@@ -19,6 +20,8 @@ const TABS = [
   { value: "time", label: "Attendance and leave" },
   { value: "payroll", label: "Payroll" },
   { value: "letters", label: "Letters" },
+  { value: "documents", label: "Employee documents" },
+  { value: "policies", label: "Policy acknowledgements" },
   { value: "reports", label: "Reports" },
   { value: "sheets", label: "Sheets" },
   { value: "settings", label: "HR settings" },
@@ -85,6 +88,8 @@ export function HRPage({ employeeId }: { employeeId?: number }) {
         <TabPanel value="time"><TimeLeaveTab /></TabPanel>
         <TabPanel value="payroll"><PayrollTab /></TabPanel>
         <TabPanel value="letters"><LettersTab /></TabPanel>
+        <TabPanel value="documents"><div className="flex flex-col gap-6"><MissingTab /><FiledTab /></div></TabPanel>
+        <TabPanel value="policies"><PoliciesTab /></TabPanel>
         <TabPanel value="reports"><ReportsTab /></TabPanel>
         <TabPanel value="sheets"><SheetsTab /></TabPanel>
         <TabPanel value="settings"><HRSettingsTab /></TabPanel>

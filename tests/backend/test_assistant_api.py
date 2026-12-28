@@ -25,7 +25,7 @@ def _executors(tmp_path, monkeypatch):
 @pytest.fixture
 def users(make_user, client):
     out = {}
-    for name, roles in (("hr", ["hr"]), ("fin", ["finance", "hr"]), ("emp", ["employee"])):
+    for name, roles in (("hr", ["hr"]), ("fin", ["finance", "hr"]), ("emp", ["employee"]), ("docs", ["documents"])):
         u = make_user(f"{name}.a@example.com", roles)
         out[name] = {"id": u["id"], "h": auth_header(login(client, email=u["email"], password=PW).json()["access_token"])}
     return out
@@ -169,6 +169,6 @@ def test_llm_failure_is_an_error_card_not_a_crash(client, users, monkeypatch):
             raise L.LLMError("OpenAI rejected the API key. Check OPENAI_API_KEY in .env.")
 
     monkeypatch.setattr("agentsmind.assistant.service.get_llm", lambda: Failing())
-    out = say(client, users["hr"]["h"], "Summarize the leave policy")
+    out = say(client, users["docs"]["h"], "Summarize the leave policy")
     c = out["cards"][0]
     assert c["kind"] == "error" and "OpenAI rejected the API key" in c["body"]

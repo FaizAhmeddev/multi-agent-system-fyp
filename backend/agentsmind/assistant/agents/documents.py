@@ -68,14 +68,46 @@ def extractive_answer(text: str, question: str, max_lines: int = 4) -> list[str]
     return [ln for _, ln in scored[:max_lines]]
 
 
+def _pass(out: dict[str, Any], slots: dict[str, Any]) -> State:
+    """A handler's result as graph state; a question keeps the conversation's slots for the answer."""
+    if out.get("question"):
+        q: State = {"question": out["question"], "options": out.get("options", []), "cards": out.get("cards", [])}
+        if out.get("ask"):
+            q["ask"] = out["ask"]
+            q["slots"] = {**slots, **out.get("slots", {})}
+        return q
+    return {"cards": out.get("cards", []), "proposals": out.get("proposals", [])}
+
+
 class DocumentsAgent(Agent):
     name = "documents"
     title = "Documents agent"
     roles = DOC_ROLES
     examples = ("Summarize the leave policy", "Find files about VPN", "What does the expense policy say about meals?",
-                "List files in Policies")
+                "List files in Policies", "File these in Drive (with files attached)",
+                "Which employees haven't submitted their CNIC copy?", "Show everything we have for Sara Khan",
+                "Send the new leave policy to everyone and track who has read it")
+
+    def permits(self, ctx: Ctx, text: str = "") -> bool:
+        """The company Drive is the Documents team's (and admin's). HR may use the employee-document part
+        (filing, missing documents, the document vault, policy acknowledgements); anyone may ask about a file
+        they attached in the chat, which reads no Drive file."""
+        from .doc_ops import intent_of
+
+        if ctx.user.has(*self.roles):
+            return True
+        files = list(getattr(ctx, "attachments", None) or [])
+        if ctx.user.has("hr") and intent_of(text, bool(files)):
+            return True
+        if re.search(r"\b(drive|folders?|file (?:it|these|them)|save to)\b", text, re.I):
+            return False
+        return bool(files) or bool(ATTACHED.search(text))  # without the file the agent asks for it
 
     def score(self, text: str) -> float:
+        from .doc_ops import owns
+
+        if owns(text):
+            return 10.0
         t = text.lower()
         s = sum(1.0 for w in DOC_WORDS if re.search(rf"\b{re.escape(w)}\b", t))
         if ATTACHED.search(text):
@@ -86,10 +118,16 @@ class DocumentsAgent(Agent):
         return s
 
     def understand(self, ctx: Ctx, state: State) -> State:
+        from .doc_ops import intent_of
+
         text = state["text"]
+        files = list(getattr(ctx, "attachments", None) or [])
+        ops = (state.get("slots") or {}).get("intent") if (state.get("slots") or {}).get("ops") else None
+        ops = ops or intent_of(text, bool(files))
+        if ops:
+            return {"intent": ops, "slots": {**(state.get("slots") or {}), "intent": ops, "ops": True}}
         intent = _intent(text.lower())
         slots: dict[str, Any] = dict(state.get("slots") or {}, intent=intent)
-        files = list(getattr(ctx, "attachments", None) or [])
         if files and (ATTACHED.search(text) or ANALYSIS.search(text) or intent in ("summarize", "ask")):
             slots["intent"] = "attached"
             return {"intent": "attached", "slots": slots}
@@ -155,6 +193,10 @@ class DocumentsAgent(Agent):
     def gather(self, ctx: Ctx, state: State) -> State:
         s, text = state["slots"], state["text"]
         intent = s["intent"]
+        if s.get("ops"):
+            from .doc_ops import handle
+
+            return _pass(handle(ctx, intent, text, s), s)
         if intent == "attached":
             return self._attached(ctx, text)
         if intent == "list":

@@ -64,4 +64,4 @@ export function useAuth(): AuthState {
   return v;
 }
 
-export const STAFF = ["hr", "it", "finance", "employee"];
+export const STAFF = ["hr", "it", "finance", "documents", "employee"];

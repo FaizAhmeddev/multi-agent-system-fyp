@@ -33,6 +33,9 @@ class HRAgent(Agent):
         s = sum(1.5 for w in P.HR_WORDS if re.search(rf"\b{re.escape(w)}\b", t))
         if re.search(r"\bEMP-\d{4,}\b", text, re.I):
             s += 2.0
+        if re.search(r"\b(?:casual|sick|annual|earned|medical|maternity|paternity|unpaid|half[- ]day)\s+leaves?\b|"
+                     r"\b(?:take|apply for|need|want|request)\s+(?:a\s+|some\s+)?(?:\w+\s+)?leave\b|\bon leave\b", t):
+            s += 2.0  # "casual leave ... for a family event" is a leave request, not a calendar event
         if P.ROLE_RE.search(text) and re.search(r"\b(best|top|strongest|suitable|cvs?|resumes?|applications?|"
                                                 r"candidates?|applicants?|hire|shortlist)\b", t) or re.search(
                 r"\b(\d+|one|two|three|five)\s+(?:best\s+)?[a-z+#.]+(?:\s+[a-z+#.]+)?\s+" + P.ROLE_NOUNS + r"s?\b", t):
@@ -70,7 +73,11 @@ class HRAgent(Agent):
         except HRError as exc:
             raise AgentError(str(exc)) from exc
         if out.get("question"):
-            return {"question": out["question"], "options": out.get("options", [])}
+            q: State = {"question": out["question"], "options": out.get("options", []), "cards": out.get("cards", [])}
+            if out.get("ask"):  # a multi-step HR conversation keeps its state for the answer
+                q["ask"] = out["ask"]
+                q["slots"] = {**s, **out.get("slots", {})}
+            return q
         res: State = {"cards": out.get("cards", [])}
         if out.get("proposals"):
             res["proposals"] = out["proposals"]
@@ -78,6 +85,14 @@ class HRAgent(Agent):
 
     @staticmethod
     def _dispatch(ctx: Ctx, intent: str, text: str, s: dict[str, Any]) -> dict[str, Any]:
+        if intent == "hire_onboard":
+            from .hire import h_hire_onboard
+
+            return h_hire_onboard(ctx, text, s)
+        if intent == "onboarding_summary":
+            from .hire import h_onboarding_summary
+
+            return h_onboarding_summary(ctx, text, s)
         if intent == "screen":
             return H.h_screen(ctx, text, s)
         if intent == "cv_find":

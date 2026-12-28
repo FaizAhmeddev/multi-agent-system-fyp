@@ -10,7 +10,9 @@ step on its own line. After approval the steps run in order:
                workflow's approval, so a replay never repeats an action.
 A failed step does not stop the others; its checklist item is marked failed with the reason and
 can be retried from the HR screens. Arguments may refer to earlier results with placeholders:
-{{employee.email}}, {{employee.finance_person_id}}, {{letter.offer.pdf}}, {{letter.welcome.docx}}.
+{{employee.email}}, {{employee.finance_person_id}}, {{letter.offer.pdf}}, {{letter.welcome.docx}},
+{{account.email}} and {{laptop.tag}} (from the IT steps), {{policies.pdf}} (all policy PDFs fetched from Drive;
+a list, spliced into lists such as email attachments).
 """
 from __future__ import annotations
 
@@ -96,7 +98,8 @@ def sheet_step(db: Session, purpose: str, values: dict[str, Any], *, title: str,
     if not any(str(c).strip() for c in row):
         return None
     return {"kind": "tool", "tool": "sheets_append", "title": title,
-            "summary": f"Add a row to '{sh.name}' ({sh.source}): " + ", ".join(str(c) for c in row if str(c).strip()),
+            "summary": f"Add a row to '{sh.name}' ({sh.source}): " + ", ".join(
+                str(c) for c in row if str(c).strip() and "{{" not in str(c)),  # placeholders are filled at run time
             "args": {"source": sh.source, "location": sh.location, "tab": sh.tab or None, "rows": [row]},
             "task": list(task) if task else None}
 
@@ -122,7 +125,84 @@ def step(kind: str, title: str, summary: str, **kw: Any) -> dict[str, Any]:
     return {"kind": kind, "title": title, "summary": summary, **kw}
 
 
-def onboarding_steps(db: Session, emp: dict[str, Any], *, tz: str, options: dict[str, bool],
+def company_domain(pol: dict[str, Any]) -> str:
+    """The company email domain: from the company email in HR settings, else the website, else a placeholder."""
+    c = pol["company"]
+    if "@" in (c.get("email") or ""):
+        return c["email"].split("@", 1)[1].strip().lower()
+    site = re.sub(r"^https?://(www\.)?", "", (c.get("website") or "").strip().lower()).split("/")[0]
+    return site or "agentsmind.example.com"
+
+
+def suggest_email(name: str, domain: str) -> str:
+    parts = [p for p in re.sub(r"[^a-z ]", " ", name.lower()).split() if p]
+    local = ".".join([parts[0], parts[-1]] if len(parts) > 1 else parts) or "new.joiner"
+    return f"{local}@{domain}"
+
+
+def _m(x: float, cur: str = "PKR") -> str:
+    return f"{cur} {x:,.0f}"
+
+
+def pay_text(pay: dict[str, Any]) -> str:
+    cur = pay.get("currency", "PKR")
+    al = pay.get("allowances") or {}
+    return (f"Gross {_m(pay['gross'], cur)} = basic {_m(pay['basic'], cur)} + house rent "
+            f"{_m(al.get('house_rent', 0), cur)} + utilities {_m(al.get('utilities', 0), cur)}; income tax "
+            f"{_m(pay['monthly_tax'], cur)}" + (f", EOBI {_m(pay['eobi'], cur)}" if pay.get("eobi") else "") +
+            f"; net {_m(pay['net'], cur)} a month")
+
+
+def template_values(emp: dict[str, Any], pol: dict[str, Any], pay: dict[str, Any]) -> dict[str, Any]:
+    """Values for the {{fields}} in letter templates kept in Drive."""
+    c, cur = pol["company"], (pay or {}).get("currency", "PKR")
+    name = emp.get("full_name", "")
+    join = S._date(emp.get("joining_date"))
+    al = (pay or {}).get("allowances") or {}
+    out = {"full_name": name, "first_name": name.split()[0] if name else "", "job_title": emp.get("job_title", ""),
+           "department": emp.get("department", ""), "company_name": c.get("name") or "the Company",
+           "company_city": c.get("city") or "Karachi", "joining_date": join.strftime("%d %B %Y") if join else "",
+           "office_start": pol["work"]["office_start"], "office_end": pol["work"]["office_end"],
+           "probation_months": pol["payroll"]["probation_months"], "notice_days": pol["payroll"]["notice_days"],
+           "annual_leave_days": pol["leave"]["annual"], "signatory_name": c.get("signatory_name", ""),
+           "signatory_title": c.get("signatory_title", "")}
+    if pay:
+        out.update(gross_salary=_m(pay["gross"], cur), basic_salary=_m(pay["basic"], cur),
+                   house_rent=_m(al.get("house_rent", 0), cur), utilities=_m(al.get("utilities", 0), cur),
+                   monthly_tax=_m(pay["monthly_tax"], cur), net_salary=_m(pay["net"], cur))
+    return out
+
+
+def onboarding_email_body(emp: dict[str, Any], pol: dict[str, Any], join: date | None,
+                          options: dict[str, Any]) -> str:
+    c = pol["company"]
+    first = (emp.get("full_name") or "").split()[0] if emp.get("full_name") else ""
+    lines = [f"Dear {first},", "",
+             f"Welcome to {c.get('name') or 'the team'}! We are delighted that you are joining us as "
+             f"{emp.get('job_title') or 'a member of the team'} in {emp.get('department') or 'our team'}.", "",
+             f"Your joining date is {join.strftime('%A, %d %B %Y') if join else 'to be confirmed'}. Please arrive by "
+             f"{pol['work']['office_start']} at our {c.get('city') or 'Karachi'} office"
+             + (f" ({c['address']})" if c.get("address") else "") + ".", "",
+             "On your first day, please bring:",
+             "- Your original CNIC and a copy",
+             "- Copies of your degrees and experience letters",
+             "- Two passport-size photographs",
+             "- Your bank account details for salary", ""]
+    if options.get("company_account"):
+        lines += ["Your company email will be {{account.email}}. IT will share your sign-in details on your first day."]
+    if options.get("laptop"):
+        lines += ["Your laptop ({{laptop.summary}}) will be ready for you, with the development tools and access you need."
+                  if options.get("profile") == "developer" else "Your laptop ({{laptop.summary}}) will be ready for you."]
+    if options.get("company_account") or options.get("laptop"):
+        lines += [""]
+    lines += ["Attached are your offer letter, employment contract, welcome letter and our company policies. Please "
+              "sign and return the offer letter and contract, and read the policies before you join.", "",
+              "If you have any questions before your first day, just reply to this email.", "",
+              "Best regards,", c.get("signatory_name") or "HR", c.get("signatory_title") or ""]
+    return "\n".join(lines).rstrip()
+
+
+def onboarding_steps(db: Session, emp: dict[str, Any], *, tz: str, options: dict[str, Any],
                      existing_id: int | None, requester: tuple[str, str]) -> list[dict[str, Any]]:
     pol = S.get_policy(db)
     join = S._date(emp.get("joining_date"))
@@ -140,7 +220,32 @@ def onboarding_steps(db: Session, emp: dict[str, Any], *, tz: str, options: dict
                       f"{len(pol['onboarding'])} onboarding, {len(pol['induction'])} induction and "
                       f"{len(pol['compliance'])} compliance items with due dates", op="checklists",
                       params={"processes": ["onboarding", "compliance", "induction"]}))
-    if options.get("contract", True):
+    pay = options.get("pay") or {}
+    dev = options.get("profile") == "developer"
+    if options.get("company_account"):
+        domain = options.get("domain") or company_domain(pol)
+        steps.append(step("tool", "Create the company account and email ID",
+                          f"{name}: {suggest_email(name, domain)} in the IT directory, "
+                          f"{'developer' if dev else 'standard'} access", tool="it_create_account",
+                          args={"full_name": name, "personal_email": "{{employee.email}}", "domain": domain,
+                                "department": emp.get("department", ""), "job_title": emp.get("job_title", ""),
+                                "profile": "developer" if dev else "standard"},
+                          on_ok="save_account", task=["onboarding", "it_setup"]))
+    if options.get("laptop"):
+        steps.append(step("tool", "Issue a laptop from IT inventory",
+                          "Developer laptop (most memory in stock) with Python, VS Code, Git, Docker and GitHub, VPN "
+                          "and Jira access" if dev else "Standard laptop with office software and VPN access",
+                          tool="it_assign_laptop",
+                          args={"employee_name": name, "employee_email": "{{employee.email}}",
+                                "department": emp.get("department", ""), "profile": "developer" if dev else "standard"},
+                          on_ok="save_laptop"))
+    if options.get("drive_documents"):
+        steps.append(step("core", "Fetch the offer letter, contract and policies from Drive and fill them in",
+                          "Offer letter and employment contract templates from Drive (HR/Templates) filled with "
+                          f"{name.split()[0] if name else 'the'}'s details, plus the company policy documents",
+                          op="drive_documents", params={"templates": ["offer", "contract"], "policies": True,
+                                                        "fields": template_values(emp, pol, pay)}))
+    elif options.get("contract", True):
         steps.append(step("core", "Generate the employment contract (Word and PDF)",
                           "Contract with salary, probation, notice and leave terms", op="letter",
                           params={"kind": "contract"}, task=["onboarding", "contract"]))
@@ -152,7 +257,19 @@ def onboarding_steps(db: Session, emp: dict[str, Any], *, tz: str, options: dict
     steps.append(step("core", "Generate the onboarding welcome letter (Word and PDF)",
                       "Welcome letter with first-day instructions" + (" and the induction plan" if induction else ""),
                       op="letter", params={"kind": "welcome", "fields": {"induction": induction}}))
-    if options.get("welcome_email", True) and emp.get("email"):
+    if options.get("welcome_email", True) and emp.get("email") and options.get("drive_documents"):
+        steps.append(step("tool", "Send the onboarding email with joining date, instructions and documents",
+                          f"To {emp['email']}: joining {join.strftime('%d %B %Y') if join else 'date to be confirmed'}"
+                          ", first-day instructions" + (", company email" if options.get("company_account") else "")
+                          + (", laptop" if options.get("laptop") else "") + "; offer letter, contract, welcome letter "
+                          "and policy documents attached", tool="gmail_send_email",
+                          args={"to": ["{{employee.email}}"],
+                                "subject": f"Welcome to {pol['company']['name'] or 'the team'}: your joining details",
+                                "body": onboarding_email_body(emp, pol, join, options),
+                                "attachments": ["{{letter.offer.pdf}}", "{{letter.contract.pdf}}",
+                                                "{{letter.welcome.pdf}}", "{{policies.pdf}}"]},
+                          task=["onboarding", "welcome"], on_ok="letters_sent"))
+    elif options.get("welcome_email", True) and emp.get("email"):
         steps.append(step("tool", "Send the welcome email with the onboarding letter",
                           f"To {emp['email']}, with the welcome letter (PDF) attached", tool="gmail_send_email",
                           args={"to": ["{{employee.email}}"], "subject": f"Welcome to {pol['company']['name'] or 'the team'}",
@@ -161,7 +278,21 @@ def onboarding_steps(db: Session, emp: dict[str, Any], *, tz: str, options: dict
                                         f"Best regards,\n{pol['company']['signatory_name'] or 'HR'}",
                                 "attachments": ["{{letter.welcome.pdf}}"]},
                           task=["onboarding", "welcome"]))
-    if options.get("it_ticket", True):
+    if options.get("it_ticket", True) and options.get("company_account") and options.get("laptop"):
+        steps.append(step("tool", "Ask IT to create the mailbox and grant access",
+                          "IT Helpdesk ticket, priority high: create the Google Workspace mailbox for the recorded "
+                          "account and set up the access listed" + (f", by {join.isoformat()}" if join else ""),
+                          tool="it_create_ticket", agent="it",
+                          args={"requester_name": requester[0], "requester_email": requester[1], "department": "HR",
+                                "category": "account", "priority": "high",
+                                "summary": f"Mailbox and access for new joiner: {name}"[:150],
+                                "description": f"AgentsMind recorded the company account {{{{account.email}}}} and "
+                                               f"issued laptop {{{{laptop.summary}}}} to {name}, "
+                                               f"{emp.get('job_title', '')} ({emp.get('department', '')}), joining "
+                                               f"{join.isoformat() if join else 'TBC'}. Please create the mailbox in "
+                                               "Google Workspace and grant the access recorded in the IT directory."},
+                          task=["onboarding", "it_setup"]))
+    elif options.get("it_ticket", True):
         steps.append(step("tool", "Ask IT to prepare the laptop, email and access", "IT Helpdesk ticket, priority high"
                           + (f", needed by {join.isoformat()}" if join else ""), tool="it_create_ticket", agent="it",
                           args={"requester_name": requester[0], "requester_email": requester[1],
@@ -174,6 +305,7 @@ def onboarding_steps(db: Session, emp: dict[str, Any], *, tz: str, options: dict
                           task=["onboarding", "it_setup"]))
     if options.get("payroll", True) and emp.get("email") and float(emp.get("monthly_salary") or 0) > 0 and join:
         steps.append(step("tool", "Add to payroll in the Finance Portal",
+                          (pay_text(pay) + f" from {join.isoformat()}") if pay else
                           f"{name}, {emp.get('department')}, {pol['payroll']['currency']} "
                           f"{float(emp['monthly_salary']):,.0f} a month from {join.isoformat()}",
                           tool="payroll_enroll_employee",
@@ -214,7 +346,9 @@ def onboarding_steps(db: Session, emp: dict[str, Any], *, tz: str, options: dict
                                 f"{join.strftime('%d %B') if join else 'your first day'} at "
                                 f"{pol['work']['office_start']}. Your welcome letter has been emailed to you."},
                           task=["onboarding", "whatsapp"]))
-    sh = sheet_step(db, "new_joiners", {**emp, "status": "onboarding", "recorded_on": date.today()},
+    # the employee code is assigned when the workflow runs, so the row refers to it with a placeholder
+    sh = sheet_step(db, "new_joiners", {**emp, "code": emp.get("code") or "{{employee.code}}", "status": "onboarding",
+                                        "recorded_on": date.today()},
                     title="Record the new joiner in your HR sheet", task=("onboarding", "record"))
     if sh:
         steps.append(sh)
@@ -411,7 +545,14 @@ def _resolve(v: Any, ctx: dict[str, Any]) -> Any:
             return _lookup(ctx, *whole.groups())
         return PLACEHOLDER.sub(lambda m: str(_lookup(ctx, *m.groups()) or ""), v)
     if isinstance(v, list):
-        return [_resolve(x, ctx) for x in v]
+        out: list[Any] = []
+        for x in v:
+            r = _resolve(x, ctx)
+            if isinstance(x, str) and isinstance(r, list):  # {{policies.pdf}} inside a list: splice its items in
+                out.extend(r)
+            else:
+                out.append(r)
+        return out
     if isinstance(v, dict):
         return {k: _resolve(x, ctx) for k, x in v.items()}
     return v
@@ -426,6 +567,13 @@ def _lookup(ctx: dict[str, Any], a: str, b: str, c: str | None) -> Any:
         if lt is None:
             raise LookupError(f"The {b.replace('_', ' ')} letter was not generated.")
         return lt.pdf_path if c in (None, "pdf") else lt.docx_path
+    if a in ("account", "laptop"):
+        rec = ctx.get(a)
+        if rec is None:
+            raise LookupError(f"No company {'account' if a == 'account' else 'laptop'} was set up in an earlier step.")
+        return rec.get(b, "")
+    if a == "policies":
+        return list(ctx.get("policies", []))
     return ""
 
 
@@ -494,11 +642,25 @@ def _on_ok(db: Session, what: str | None, result: dict[str, Any], ctx: dict[str,
     e = ctx.get("employee")
     if not what or e is None:
         return
+    if what == "save_account":
+        ctx["account"] = dict(result.get("account") or {})
+        return
+    if what == "save_laptop":
+        a = dict(result.get("asset") or {})
+        a["summary"] = f"{a.get('tag', '')} {a.get('model', '')}".strip()
+        ctx["laptop"] = a
+        return
     if what == "save_finance_id":
         pid = (result.get("person") or {}).get("id")
         if pid:
             e.finance_person_id = str(pid)
             db.commit()
+    elif what == "letters_sent":
+        from ..db.base import utcnow
+
+        for lt in ctx["letters"].values():
+            lt.status, lt.sent_at = "sent", utcnow()
+        db.commit()
     elif what.startswith("letter_sent:"):
         lt = ctx["letters"].get(what.split(":", 1)[1])
         if lt is not None:
@@ -523,6 +685,9 @@ def _core(db: Session, op: str, p: dict[str, Any], ctx: dict[str, Any], actor: U
             raise RuntimeError(f"No payroll run for {p['month']}.")
         run_.status = p["status"]
         db.commit()
+        from ..finance.service import close_finished_advances
+
+        close_finished_advances(db)  # advances whose last instalment this payroll paid are now complete
         return f"Payroll {run_.month} {run_.status}"
     if op == "attendance_import":
         n = 0
@@ -551,6 +716,8 @@ def _core(db: Session, op: str, p: dict[str, Any], ctx: dict[str, Any], actor: U
             base = e.joining_date if proc != "separation" else e.last_working_day
             n += len(S.create_checklist(db, e, proc, base))
         return f"{n} checklist item(s)"
+    if op == "drive_documents":
+        return _drive_documents(db, p, ctx, actor, key, i)
     if op == "letter":
         kind = p["kind"]
         wk = f"{key}|{i}"
@@ -583,3 +750,85 @@ def _core(db: Session, op: str, p: dict[str, Any], ctx: dict[str, Any], actor: U
         db.commit()
         return f"{e.full_name} is now separated"
     raise RuntimeError(f"Unknown step '{op}'.")
+
+
+# ---------------------------------------------------------------------------- documents from Drive
+
+# Which Drive file is the template for a letter: its name contains "template" and one of these words.
+TEMPLATE_WORDS = {"offer": ("offer",), "contract": ("contract",)}
+POLICY_WORDS = ("policy", "policies", "code of conduct", "handbook")
+
+
+def _norm_name(name: str) -> str:
+    return re.sub(r"[_\-.]+", " ", name).lower()
+
+
+def _doc_title(name: str) -> str:
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return re.sub(r"[_\-]+", " ", stem).strip()
+
+
+def _drive_call(db: Session, actor: User, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    from ..agents.gateway import call_tool
+
+    o = call_tool(db, agent="hr", tool=tool, args=args, user=actor)
+    if o.status != "ok":
+        raise RuntimeError(o.error or f"{tool} failed")
+    return o.result
+
+
+def _drive_documents(db: Session, p: dict[str, Any], ctx: dict[str, Any], actor: User, key: str, i: int) -> str:
+    """Fetch the letter templates and the company policies from Drive (through the workspace MCP server), fill each
+    template with this employee's details and save everything as Word and PDF for the onboarding email.
+    A letter with no template in Drive uses the built-in one; the summary says which was used."""
+    from . import letters as L
+
+    e: Employee = ctx["employee"]
+    values = dict(p.get("fields") or {})
+    if ctx.get("account"):
+        values["company_email"] = ctx["account"].get("email", "")
+    if ctx.get("laptop"):
+        values["laptop"] = ctx["laptop"].get("summary", "")
+    notes: list[str] = []
+    templates = [f for f in _drive_call(db, actor, "drive_search", {"query": "template", "page_size": 25})["items"]
+                 if "template" in _norm_name(f["name"])]
+    for kind in p.get("templates", []):
+        wk = f"{key}|{i}|{kind}"
+        prior = next((lt for lt in db.scalars(select(HRLetter).where(HRLetter.employee_id == e.id,
+                                                                    HRLetter.kind == kind))
+                      if (lt.fields or {}).get("workflow_key") == wk), None)
+        if prior is not None:
+            ctx["letters"][kind] = prior
+            continue
+        src = next((f for f in templates if any(w in _norm_name(f["name"]) for w in TEMPLATE_WORDS[kind])), None)
+        if src is not None:
+            text = _drive_call(db, actor, "drive_read_file", {"file_id": src["id"]})["text"]
+            lt, missing = S.create_letter_from_text(db, kind, text, {**values, "workflow_key": wk}, employee=e,
+                                                    user=actor, source=src.get("path") or src["name"])
+            notes.append(f"{L.KINDS[kind]} filled from the Drive template {src['name']}" +
+                         (f" (left blank: {', '.join(missing)})" if missing else ""))
+        else:
+            lt = S.create_letter(db, kind, {**values, "workflow_key": wk}, employee=e, user=actor)
+            notes.append(f"{L.KINDS[kind]}: no template in Drive, so the built-in letter was used")
+        ctx["letters"][kind] = lt
+    if p.get("policies", True):
+        seen: dict[str, dict[str, Any]] = {}
+        for q in ("policy", "code of conduct"):
+            for f in _drive_call(db, actor, "drive_search", {"query": q, "page_size": 25})["items"]:
+                n = _norm_name(f["name"])
+                if "template" not in n and any(w in n for w in POLICY_WORDS):
+                    seen.setdefault(f["id"], f)
+        picked = sorted(seen.values(), key=lambda f: (not (f.get("path") or "").lower().startswith("policies/"),
+                                                      f["name"].lower()))[: int(p.get("max_policies", 3))]
+        ctx["policies"], names = [], []
+        for n, f in enumerate(picked):
+            text = _drive_call(db, actor, "drive_read_file", {"file_id": f["id"]})["text"]
+            ctx["policies"].append(S.save_policy_pdf(db, e, _doc_title(f["name"]), text, n))
+            names.append(_doc_title(f["name"]))
+        ctx["policy_names"] = names
+        for lt in ctx["letters"].values():  # remembered on the letters, for the onboarding summary
+            lt.fields = {**(lt.fields or {}), "policies": names}
+        db.commit()
+        notes.append(f"{len(names)} policy document(s) from Drive: {', '.join(names)}" if names
+                     else "No policy documents found in Drive")
+    return "; ".join(notes)

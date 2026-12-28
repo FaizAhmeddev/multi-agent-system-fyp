@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Logo } from "../../components/layout/AppShell";
-import { Button, Field, Input, Notice } from "../../components/ui/primitives";
+import { Button, Field, Input, Notice, Select } from "../../components/ui/primitives";
 import { api, ApiError } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { Link, useRouter } from "../../lib/router";
@@ -50,7 +50,7 @@ export function LoginPage() {
   };
 
   return (
-    <AuthFrame title="Sign in" subtitle="Use the account your administrator created for you.">
+    <AuthFrame title="Sign in" subtitle="Sign in with your AgentsMind account.">
       <form onSubmit={submit} className="flex flex-col gap-4" noValidate>
         {error && <Notice tone="danger">{error}</Notice>}
         <Field label="Email" required>
@@ -66,9 +66,102 @@ export function LoginPage() {
         <Button type="submit" variant="primary" busy={busy} className="w-full">
           Sign in
         </Button>
-        <Link to="/forgot-password" className="text-sm text-primary hover:underline">
-          Forgot your password?
-        </Link>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+          <Link to="/forgot-password" className="text-primary hover:underline">
+            Forgot your password?
+          </Link>
+          <Link to="/signup" className="font-medium text-primary hover:underline">
+            Create an account
+          </Link>
+        </div>
+      </form>
+    </AuthFrame>
+  );
+}
+
+const DEPARTMENTS = [
+  { value: "employee", label: "Employee (Assistant and my own requests)" },
+  { value: "hr", label: "HR" },
+  { value: "it", label: "IT" },
+  { value: "finance", label: "Finance" },
+  { value: "documents", label: "Documents team (company Drive)" },
+];
+
+export function SignupPage() {
+  const [f, setF] = useState({ full_name: "", email: "", password: "", confirm: "", department: "employee", reason: "" });
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const set = (k: keyof typeof f, v: string) => setF((s) => ({ ...s, [k]: v }));
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const errs: Record<string, string> = {};
+    if (f.full_name.trim().length < 2) errs.full_name = "Enter your full name.";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f.email.trim())) errs.email = "Enter a valid email address.";
+    if (f.password.length < 12) errs.password = "Use at least 12 characters.";
+    if (f.confirm !== f.password) errs.confirm = "The passwords do not match.";
+    setErrors(errs);
+    if (Object.keys(errs).length) return;
+    setBusy(true);
+    try {
+      const r = await api<{ message: string }>("/api/auth/signup", {
+        body: { full_name: f.full_name.trim(), email: f.email.trim(), password: f.password, department: f.department, reason: f.reason.trim() },
+      });
+      setDone(r.message);
+    } catch (err) {
+      if (err instanceof ApiError && err.fields.length) setErrors(Object.fromEntries(err.fields.map((x) => [x.field.split(".").pop()!, x.message])));
+      else setError(err instanceof ApiError ? err.message : "Sign-up failed. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (done) {
+    return (
+      <AuthFrame title="Request sent" subtitle="An administrator will review your account.">
+        <div className="flex flex-col gap-4" data-testid="signup-done">
+          <Notice>{done}</Notice>
+          <Link to="/login" className="text-sm text-primary hover:underline">Back to sign in</Link>
+        </div>
+      </AuthFrame>
+    );
+  }
+
+  return (
+    <AuthFrame title="Create an account" subtitle="An administrator approves new accounts before they can sign in.">
+      <form onSubmit={submit} className="flex flex-col gap-4" noValidate>
+        {error && <Notice tone="danger">{error}</Notice>}
+        <Field label="Full name" required error={errors.full_name}>
+          {(id, d) => <Input id={id} aria-describedby={d} autoComplete="name" value={f.full_name} onChange={(e) => set("full_name", e.target.value)} autoFocus />}
+        </Field>
+        <Field label="Work email" required error={errors.email}>
+          {(id, d) => <Input id={id} aria-describedby={d} type="email" autoComplete="email" value={f.email} onChange={(e) => set("email", e.target.value)} />}
+        </Field>
+        <Field label="Password" required error={errors.password} hint="At least 12 characters, not containing your email name.">
+          {(id, d) => <Input id={id} aria-describedby={d} type="password" autoComplete="new-password" value={f.password} onChange={(e) => set("password", e.target.value)} />}
+        </Field>
+        <Field label="Confirm password" required error={errors.confirm}>
+          {(id, d) => <Input id={id} aria-describedby={d} type="password" autoComplete="new-password" value={f.confirm} onChange={(e) => set("confirm", e.target.value)} />}
+        </Field>
+        <Field label="Access you need" hint="The administrator decides the final access.">
+          {(id, d) => (
+            <Select id={id} aria-describedby={d} value={f.department} onChange={(e) => set("department", e.target.value)}>
+              {DEPARTMENTS.map((x) => <option key={x.value} value={x.value}>{x.label}</option>)}
+            </Select>
+          )}
+        </Field>
+        <Field label="Reason (optional)" error={errors.reason}>
+          {(id, d) => <Input id={id} aria-describedby={d} maxLength={300} placeholder="For example: new HR officer, joined this week" value={f.reason} onChange={(e) => set("reason", e.target.value)} />}
+        </Field>
+        <Button type="submit" variant="primary" busy={busy} className="w-full">
+          Create account
+        </Button>
+        <p className="text-sm text-muted">
+          Already have an account? <Link to="/login" className="text-primary hover:underline">Sign in</Link>
+        </p>
       </form>
     </AuthFrame>
   );

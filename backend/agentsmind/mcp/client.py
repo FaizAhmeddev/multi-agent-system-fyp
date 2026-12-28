@@ -4,16 +4,24 @@ Each call opens a Streamable HTTP session with the server's bearer token, calls 
 tool, and returns its structured result. Read-only tools are retried with backoff;
 write tools are never retried here (the gateway passes an idempotency key, so a retry
 from a higher level cannot create duplicates).
+
+Read results are cached for MCP_CACHE_SECONDS (per tool and arguments; some tools use a
+shorter or longer time, see CACHE_TTL). A successful write to a server clears that
+server's cached reads, so an agent never sees its own change missing. Every call is
+profiled (perf.record) with its latency and whether it came from the cache.
 """
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import copy
+import hashlib
 import logging
 import time
 from dataclasses import dataclass
 from typing import Any
 
+from .. import perf
 from ..agents.catalog import READ, TOOLS
 
 log = logging.getLogger("agentsmind.mcp")
@@ -109,7 +117,35 @@ def _timeout_for(tool: str, default: float) -> float:
     return max(default, 60.0) if tool.startswith(SLOW_PREFIXES) else default
 
 
-def call_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+_read_cache = perf.TTLCache("mcp", max_items=1024)
+
+# Seconds a read result stays fresh, by tool prefix (first match wins). None = the MCP_CACHE_SECONDS default.
+# Live status and anything a user may be waiting on changes fast; documents and folder listings do not.
+CACHE_TTL: tuple[tuple[str, float | None], ...] = (
+    ("agent_status", 0), ("queue_stats", 0), ("connections_status", 5), ("gmail_", 15), ("email_", 15),
+    ("whatsapp_", 0), ("it_", 10), ("calendar_", 15), ("drive_read_file", 300), ("cv_folder_read", 300),
+    ("docs_", 120), ("drive_", 60), ("cv_folder_", 60), ("sheets_", 20), ("finance_", None), ("payroll_", None),
+)
+
+
+def cache_ttl(tool: str, default: float) -> float:
+    if default <= 0:
+        return 0.0
+    for prefix, ttl in CACHE_TTL:
+        if tool.startswith(prefix):
+            return default if ttl is None else ttl
+    return default
+
+
+def invalidate_server(server: str) -> int:
+    """Forget cached reads of one server (after a write to it)."""
+    n = _read_cache.invalidate(server)
+    if n:
+        log.debug("mcp cache invalidated", extra={"server": server, "entries": n})
+    return n
+
+
+def call_tool(tool: str, args: dict[str, Any], *, use_cache: bool = True) -> dict[str, Any]:
     from ..settings import get_settings
 
     spec = TOOLS[tool]
@@ -117,6 +153,31 @@ def call_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     if cfg is None:
         raise MCPCallError(f"{spec.server} is not configured (set its URL and token in .env).", code="not_configured")
     s = get_settings()
+    ttl = cache_ttl(tool, s.mcp_cache_seconds) if spec.risk == READ and use_cache else 0.0
+    # the URL and a hash of the token are part of the key: a changed or wrong token never gets cached answers
+    key = perf.cache_key(cfg.name, cfg.url, hashlib.sha256(cfg.token.encode()).hexdigest()[:16], tool, args) \
+        if ttl > 0 else ""
+    if ttl > 0:
+        hit = _read_cache.get(key)
+        if hit is not None:
+            perf.record("mcp", tool, 0.0, cached=True)
+            return copy.deepcopy(hit)
+    start0 = time.perf_counter()
+    try:
+        out = _call_uncached(cfg, spec, tool, args, s)
+    except BaseException:
+        perf.record("mcp", tool, (time.perf_counter() - start0) * 1000, ok=False)
+        raise
+    finally:
+        if spec.risk != READ:
+            invalidate_server(cfg.name)  # also after a failed write: it may have half-happened
+    perf.record("mcp", tool, (time.perf_counter() - start0) * 1000)
+    if ttl > 0:
+        _read_cache.set(key, copy.deepcopy(out), ttl, group=cfg.name)
+    return out
+
+
+def _call_uncached(cfg: ServerConfig, spec, tool: str, args: dict[str, Any], s) -> dict[str, Any]:
     attempts = 1 + (s.mcp_read_retries if spec.risk == READ else 0)
     last: BaseException | None = None
     for i in range(attempts):
@@ -193,12 +254,15 @@ _WRITE_WITH_KEY = {
     "finance_update_person": ("idempotency_key",),
     "finance_delete_person": ("idempotency_key",),
     "it_create_ticket": ("idempotency_key",),
+    "it_assign_laptop": ("idempotency_key",),
+    "it_create_account": ("idempotency_key",),
     "calendar_create_event": ("idempotency_key",),
     "calendar_update_event": ("idempotency_key",),
     "calendar_cancel_event": ("idempotency_key",),
     "gmail_send_email": ("idempotency_key",),
     "sheets_append": ("idempotency_key",),
     "drive_upload_file": ("idempotency_key",),
+    "drive_save_file": ("idempotency_key",),
     "whatsapp_send": ("idempotency_key",),
     "payroll_enroll_employee": ("idempotency_key",),
     "payroll_end_employment": ("idempotency_key",),

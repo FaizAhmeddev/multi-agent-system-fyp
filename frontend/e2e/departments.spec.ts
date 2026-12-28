@@ -1,8 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { signIn } from "./helpers";
 
-test("IT: an employee raises a complaint and gets the ticket number and confirmation page", async ({ page, context }) => {
-  await signIn(page, "employee");
+test("IT: IT staff raise a complaint and get the ticket number and confirmation page", async ({ page, context }) => {
+  await signIn(page, "it");
   await page.goto("/it");
   await page.getByRole("button", { name: "New complaint" }).click();
   const dlg = page.getByRole("dialog");
@@ -42,15 +42,19 @@ test("Finance: add a person, then delete only after typing the full name", async
 test("HR: screening fills the board and flags the hostile CV for review", async ({ page }) => {
   await signIn(page, "hr");
   await page.goto("/hr");
+  // Since 0.6.0 screening lives in the Recruitment tab and needs the role to screen against.
+  await page.getByRole("tab", { name: "Recruitment" }).click();
+  await page.getByLabel("Role").fill("Python Developer");
   await page.getByRole("button", { name: "Screen CVs" }).click();
   const board = page.getByTestId("candidates-board");
-  const hostile = board.getByTestId("candidate-card").filter({ hasText: "Alex Example" });
+  // The same person can have a card per role screened before, so check the newest one, at the top.
+  const hostile = board.getByTestId("candidate-card").filter({ hasText: "Alex Example" }).first();
   await expect(hostile).toContainText("Needs review", { timeout: 45_000 });
   await expect(board).toContainText("Sara Khan");
 });
 
 test("Documents: summary is labeled Simulated without a model", async ({ page }) => {
-  await signIn(page, "hr");
+  await signIn(page, "documents");
   await page.goto("/documents");
   await page.getByRole("button", { name: /Leave_Policy/ }).click();
   await page.getByRole("button", { name: "Summarize" }).click();
@@ -60,7 +64,29 @@ test("Documents: summary is labeled Simulated without a model", async ({ page })
 });
 
 test("Communications: the hostile message is marked suspicious", async ({ page }) => {
-  await signIn(page, "employee");
+  await signIn(page, "admin");
   await page.goto("/communications");
   await expect(page.getByTestId("inbox")).toContainText("Suspicious");
+});
+
+test("Finance: purchase requests, advances, invoices and certificates have their own tabs", async ({ page }) => {
+  await signIn(page, "finance");
+  await page.goto("/finance");
+  for (const [tab, panel] of [["Purchase requests", "Purchase requests"], ["Advances", "Salary advances and loans"],
+    ["Tax invoices", "Sales tax invoices"], ["Salary certificates", "Salary and tax certificates"]]) {
+    await page.getByRole("tab", { name: tab }).click();
+    await expect(page.getByRole("heading", { name: panel })).toBeVisible();
+  }
+  await page.getByRole("tab", { name: "Purchase requests" }).click();
+  await expect(page.getByRole("table", { name: "Purchase budgets" })).toContainText("IT");
+});
+
+test("HR: employee documents and policy acknowledgements are tabs of the HR page", async ({ page }) => {
+  await signIn(page, "hr");
+  await page.goto("/hr");
+  await page.getByRole("tab", { name: "Employee documents" }).click();
+  await expect(page.getByRole("heading", { name: "Filed documents" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Document", exact: true })).toContainText("CNIC copy");
+  await page.getByRole("tab", { name: "Policy acknowledgements" }).click();
+  await expect(page.getByText("Send the new leave policy to everyone")).toBeVisible();
 });

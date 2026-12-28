@@ -60,15 +60,16 @@ function useNav(): NavItem[] {
     { to: "/assistant", label: "Assistant", icon: <Bot aria-hidden className="size-4" /> },
     { to: "/approvals", label: "Approvals", icon: <ClipboardCheck aria-hidden className="size-4" />, badge: pending.data?.total },
     { to: "/hr", label: "HR", icon: <Briefcase aria-hidden className="size-4" />, dept: "hr" },
-    { to: "/it", label: "IT", icon: <Ticket aria-hidden className="size-4" />, dept: "it_any" },
+    { to: "/it", label: "IT", icon: <Ticket aria-hidden className="size-4" />, dept: "it" },
     { to: "/finance", label: "Finance", icon: <Wallet aria-hidden className="size-4" />, dept: "finance" },
     { to: "/documents", label: "Documents", icon: <FileText aria-hidden className="size-4" />, dept: "documents" },
     { to: "/communications", label: "Communications", icon: <Calendar aria-hidden className="size-4" />, dept: "communications" },
     { to: "/admin", label: "Admin", icon: <Shield aria-hidden className="size-4" />, admin: true },
     { to: "/settings", label: "Settings", icon: <Settings aria-hidden className="size-4" /> },
   ];
-  // Everyone can raise and follow their own IT tickets; the IT department view is for IT staff.
-  return items.filter((i) => (i.admin ? has("admin") : !i.dept || i.dept === "it_any" || ok(i.dept)));
+  // Each person sees only their own department's tab. Requests to other departments (an IT ticket from HR)
+  // go through the Assistant, and their approvals through Approvals.
+  return items.filter((i) => (i.admin ? has("admin") : !i.dept || ok(i.dept)));
 }
 
 function NavLinks({ onNavigate }: { onNavigate?: () => void }) {

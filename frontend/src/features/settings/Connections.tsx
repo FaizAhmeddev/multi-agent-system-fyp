@@ -40,7 +40,7 @@ export function ConnectionsPanel() {
         <div className="flex flex-col gap-3">
           {w.error && <Notice tone="warning">workspace-mcp: {w.error}</Notice>}
           <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-sm sm:grid-cols-[10rem_1fr]">
-            <Row name="OpenAI" ok={c.openai}>{c.openai ? `Model ${c.model}` : "Set OPENAI_API_KEY in .env; until then answers are labeled Simulated."}</Row>
+            <Row name={c.provider ? `Language model (${c.provider})` : "Language model"} ok={c.openai}>{c.openai ? `Model ${c.model}` : "Set OPENROUTER_API_KEY or OPENAI_API_KEY in .env; until then answers are labeled Simulated."}</Row>
             <Row name="Gmail" ok={w.mail === "imap" || w.mail === "google"}>
               {w.mail === "imap" ? `${w.mail_account} (app password)` : w.mail === "google" ? "Gmail API" : "Set GMAIL_EMAIL and GMAIL_APP_PASSWORD in .env."}
             </Row>

@@ -158,6 +158,64 @@ def day_rate(gross: float, year: int, month: int, policy: dict[str, Any]) -> flo
     return gross / calendar.monthrange(year, month)[1]
 
 
+def slab_tax(annual: float, slabs: list[list[Any]]) -> float:
+    """Annual income tax from salaried slabs: fixed amount + rate x (income - threshold) for the bracket it falls in."""
+    if annual <= 0:
+        return 0.0
+    for upto, fixed, rate, over in slabs:
+        if upto is None or annual <= float(upto):
+            return money(float(fixed) + (annual - float(over)) * float(rate) / 100)
+    return 0.0
+
+
+def tax_rule(policy: dict[str, Any]) -> tuple[str, float]:
+    """('fbr_slabs' | 'percent' | 'none', flat percent)."""
+    p = policy["payroll"]
+    pct = float(p.get("tax_withholding_percent") or 0)
+    mode = p.get("tax_mode") or ("percent" if pct > 0 else "fbr_slabs")
+    if mode == "fbr_slabs" and not p.get("tax_slabs"):
+        mode = "none"
+    return mode, pct
+
+
+def monthly_tax(earned: float, policy: dict[str, Any]) -> tuple[float, str]:
+    """Income tax for one month's taxable pay, and a note saying how it was worked out."""
+    mode, pct = tax_rule(policy)
+    if mode == "percent":
+        return money(earned * pct / 100), f"Income tax at the flat {pct:g}% set in HR > Settings > Payroll."
+    if mode == "fbr_slabs":
+        annual = earned * 12
+        return (money(slab_tax(annual, policy["payroll"]["tax_slabs"]) / 12),
+                f"Income tax from the FBR salaried slabs ({policy['payroll'].get('tax_year', '')}): annual tax on "
+                "12 x this month's taxable pay, divided by 12.")
+    return 0.0, "Income tax not withheld (the tax rule in HR > Settings > Payroll)."
+
+
+def pay_breakdown(gross: float, policy: dict[str, Any], allowances: dict[str, float] | None = None) -> dict[str, Any]:
+    """A gross monthly salary as basic + allowances, income tax, EOBI and net pay, every figure shown.
+
+    With no allowances recorded, the gross is split with the house rent and utilities percentages of basic from
+    HR settings (basic = gross / (1 + house rent % + utilities %)). All parts are treated as taxable salary."""
+    p = policy["payroll"]
+    gross = money(gross)
+    if allowances:
+        parts = {k: money(float(v)) for k, v in allowances.items()}
+        basic = money(gross - sum(parts.values()))
+    else:
+        hr_pct, ut_pct = float(p.get("house_rent_pct_of_basic") or 0), float(p.get("utilities_pct_of_basic") or 0)
+        basic = money(gross / (1 + hr_pct / 100 + ut_pct / 100))
+        house = money(basic * hr_pct / 100)
+        parts = {"house_rent": house, "utilities": money(gross - basic - house)}
+    tax, note = monthly_tax(gross, policy)
+    eobi = money(float(p.get("eobi_employee_amount") or 0))
+    mode, _ = tax_rule(policy)
+    return {"gross": gross, "basic": basic, "allowances": parts, "annual_taxable": money(gross * 12),
+            "annual_tax": money(slab_tax(gross * 12, p["tax_slabs"])) if mode == "fbr_slabs" else money(tax * 12),
+            "monthly_tax": tax, "eobi": eobi, "net": money(gross - tax - eobi), "currency": p.get("currency") or "PKR",
+            "tax_note": note, "eobi_note": "" if eobi else "EOBI employee share not set: add it in HR > Settings > "
+                                                           "Payroll (it changes every year)."}
+
+
 def payroll_line(*, employee: dict[str, Any], year: int, month: int, policy: dict[str, Any],
                  unpaid_leave_days: float, absent_days: float) -> dict[str, Any]:
     """One employee's pay for a month. Joiners and leavers are paid for the days they were employed."""
@@ -176,8 +234,7 @@ def payroll_line(*, employee: dict[str, Any], year: int, month: int, policy: dic
     leave_deduction = money((unpaid_leave_days + deduct_absent) * rate)
     earned = max(gross - proration - leave_deduction, 0.0)
     eobi = money(float(policy["payroll"].get("eobi_employee_amount") or 0)) if employed_days else 0.0
-    tax_pct = float(policy["payroll"].get("tax_withholding_percent") or 0)
-    tax = money(earned * tax_pct / 100)
+    tax, tax_note = monthly_tax(earned, policy)
     net = money(earned - eobi - tax)
     return {"employee_id": employee.get("id"), "code": employee.get("code", ""), "name": employee.get("full_name", ""),
             "department": employee.get("department", ""), "basic": money(basic), "allowances": money(sum(
@@ -185,7 +242,7 @@ def payroll_line(*, employee: dict[str, Any], year: int, month: int, policy: dic
             "days_in_month": days_in_month, "proration": proration, "unpaid_leave_days": unpaid_leave_days,
             "absent_days": absent_days if deduct_absent else 0, "leave_deduction": leave_deduction,
             "eobi": eobi, "tax": tax, "net": max(net, 0.0), "currency": employee.get("currency") or "PKR",
-            "tax_note": "" if tax_pct else "Income tax not withheld: set the rate in HR > Settings > Payroll."}
+            "tax_note": tax_note}
 
 
 def final_settlement(*, employee: dict[str, Any], last_day: date, policy: dict[str, Any], annual_remaining: float,

@@ -103,7 +103,10 @@ def core(stack, monkeypatch, client):
     reset_settings_cache()
     saved = dict(gateway.EXECUTORS)
     names = register_mcp_executors()
-    assert len(names) == 13  # 8 finance + 5 IT tools
+    from agentsmind.agents.catalog import TOOLS
+
+    expected = {t for t, spec in TOOLS.items() if spec.server in ("finance-mcp", "it-mcp")}
+    assert set(names) == expected  # every finance (people + payroll) and IT tool, nothing else
     yield stack
     gateway.EXECUTORS.clear()
     gateway.EXECUTORS.update(saved)
@@ -138,13 +141,17 @@ def test_mcp_tools_have_schemas_and_annotations(core):
 
     fin = {t["name"]: t for t in list_tools("finance-mcp")}
     assert set(fin) == {"finance_list_people", "finance_get_person", "finance_create_person", "finance_update_person",
-                        "finance_delete_person", "finance_search_people", "finance_summary", "finance_list_payments"}
+                        "finance_delete_person", "finance_search_people", "finance_summary", "finance_list_payments",
+                        "payroll_enroll_employee", "payroll_end_employment", "payroll_record_payment"}
+    for t in ("payroll_enroll_employee", "payroll_end_employment", "payroll_record_payment"):
+        assert not fin[t]["read_only"] and "idempotency_key" in fin[t]["input_schema"]["required"]
     assert fin["finance_summary"]["read_only"] and not fin["finance_create_person"]["read_only"]
     assert fin["finance_delete_person"]["destructive"]
     assert "idempotency_key" in fin["finance_create_person"]["input_schema"]["required"]
     assert fin["finance_summary"]["output_schema"]["properties"]["source_tool"]
     it = {t["name"] for t in list_tools("it-mcp")}
-    assert it == {"it_create_ticket", "it_get_ticket", "it_list_tickets", "it_update_ticket_status", "it_add_comment"}
+    assert it == {"it_create_ticket", "it_get_ticket", "it_list_tickets", "it_update_ticket_status", "it_add_comment",
+                  "it_list_assets", "it_assign_laptop", "it_list_accounts", "it_create_account"}
 
 
 def test_bad_mcp_token_is_reported_clearly(core, monkeypatch):
@@ -209,6 +216,31 @@ def test_retry_with_same_approval_key_creates_no_duplicate(core, db, people):
     con = _fin_db(core)
     assert con.execute("SELECT COUNT(*) FROM people WHERE email='usman.t@example.com'").fetchone()[0] == 1
     con.close()
+
+
+def test_laptop_and_company_account_through_it_mcp_are_idempotent(core, db, people):
+    """HR (through the gateway) issues a developer laptop and records a company account; a replay of the same MCP
+    call (same idempotency key, e.g. after a timeout) changes nothing."""
+    from agentsmind.agents.gateway import call_tool
+    from agentsmind.db.models import User
+    from agentsmind.mcp.client import call_tool as mcp_call
+
+    hr = db.get(User, people["hr"]["id"])
+    lap = {"employee_name": "Sara Khan", "employee_email": "sara.khan@example.com", "department": "Engineering",
+           "profile": "developer"}
+    out = call_tool(db, agent="hr", tool="it_assign_laptop", args=lap, user=hr, direct=True, request_key="lap-sara")
+    assert out.status == "ok" and out.result["assigned"] and out.result["asset"]["ram_gb"] == 32
+    replay = mcp_call("it_assign_laptop", {**lap, "idempotency_key": "replayed-key-0001"})
+    assert replay["assigned"] is False and replay["asset"]["tag"] == out.result["asset"]["tag"]  # same person
+    acct = {"full_name": "Sara Khan", "personal_email": "sara.khan@example.com", "domain": "agentsmind.example.com",
+            "department": "Engineering", "job_title": "Python Developer", "profile": "developer"}
+    a = call_tool(db, agent="hr", tool="it_create_account", args=acct, user=hr, direct=True, request_key="acct-sara")
+    assert a.status == "ok" and a.result["account"]["email"] == "sara.khan@agentsmind.example.com"
+    stock = call_tool(db, agent="hr", tool="it_list_assets", args={"status": "in_stock"}, user=hr)
+    assert stock.status == "ok" and stock.result["in_stock"] == 7
+    emp = db.get(User, people["emp"]["id"])
+    denied = call_tool(db, agent="it", tool="it_assign_laptop", args=lap, user=emp, direct=True, request_key="x")
+    assert denied.status == "denied"  # employees cannot issue laptops
 
 
 def test_payroll_total_equals_independent_sql(core, client, people):
@@ -301,3 +333,66 @@ def test_admin_mcp_health(core, client, admin_token):
     by = {s["server"]: s for s in r["servers"]}
     assert by["finance-mcp"]["reachable"] and by["it-mcp"]["reachable"] and by["finance-mcp"]["missing"] == []
     assert by["calendar-mcp"]["reachable"] is False and by["calendar-mcp"]["configured"] is False
+
+
+# ── performance against the real MCP servers ────────────────────────────────
+
+def test_repeated_reads_hit_the_cache_and_a_write_refreshes_them(core, client, people, db):
+    """Read twice: the second answer comes from the cache. Approve a write on the same server: the next
+    read goes to the server again and shows the change (never a stale cached answer)."""
+    from agentsmind import perf
+    from agentsmind.agents.gateway import call_tool
+    from agentsmind.db.models import User
+
+    perf.reset()
+    fin_user = db.get(User, people["fin"]["id"])
+    q = {"query": "Zainab Perf", "limit": 10}
+    before = call_tool(db, agent="finance", tool="finance_search_people", args=q, user=fin_user)
+    again = call_tool(db, agent="finance", tool="finance_search_people", args=q, user=fin_user)
+    assert before.result == again.result and before.result["items"] == []
+    assert perf.snapshot()["caches"]["mcp"]["hits"] == 1
+
+    args = {"full_name": "Zainab Perf", "email": "zainab.perf@example.com", "department": "Finance",
+            "job_title": "Analyst", "monthly_salary": "90000", "currency": "PKR", "start_date": "2026-12-01"}
+    first = call_tool(db, agent="finance", tool="finance_create_person", args=args, user=fin_user)
+    r = client.post(f"/api/approvals/{first.approval_id}/approve", json={}, headers=people["fin"]["h"])
+    assert r.json()["outcome"]["status"] == "ok", r.text
+    after = call_tool(db, agent="finance", tool="finance_search_people", args=q, user=fin_user)
+    assert [p["email"] for p in after.result["items"]] == ["zainab.perf@example.com"]
+
+
+def test_parallel_reads_against_real_servers(core, db, people):
+    """Several reads in one batch against a real MCP server: all succeed, in order, no slower than one by one."""
+    import time as _t
+
+    from agentsmind.agents.gateway import call_tool, call_tools_parallel
+    from agentsmind.db.models import User
+    from agentsmind.mcp import client as mcp
+
+    fin_user = db.get(User, people["fin"]["id"])
+    calls = [("finance_search_people", {"query": f"nobody-{i}", "limit": 5}) for i in range(6)]
+    # Warm up once, so neither timing pays for opening the MCP session.
+    mcp._read_cache.clear()
+    call_tools_parallel(db, agent="finance", calls=calls, user=fin_user)
+
+    # Compare like with like: both paths go through the gateway (checks, ToolCall rows, audit),
+    # with the read cache empty. Best of three, so one slow scheduler tick on a busy or 2-core
+    # machine does not decide the result.
+    def timed(fn):
+        best = float("inf")
+        for _ in range(3):
+            mcp._read_cache.clear()
+            start = _t.perf_counter()
+            res = fn()
+            best = min(best, _t.perf_counter() - start)
+        return best, res
+
+    par, outs = timed(lambda: call_tools_parallel(db, agent="finance", calls=calls, user=fin_user))
+    assert [o.status for o in outs] == ["ok"] * 6
+    assert [o.tool for o in outs] == [t for t, _ in calls]
+    seq, _ = timed(lambda: [call_tool(db, agent="finance", tool=t, args=a, user=fin_user) for t, a in calls])
+    # Against local servers each call is mostly client-side CPU (opening the MCP session), which threads
+    # cannot overlap under the GIL, so parallel is not reliably faster here; that speed-up is proven with
+    # I/O-bound calls in test_perf_units.test_run_parallel_keeps_order_and_runs_concurrently. Here the
+    # parallel path must simply not cost noticeably more than running the same calls one by one.
+    assert par < seq * 1.5 + 0.05, f"parallel {par:.2f} s vs one by one {seq:.2f} s"

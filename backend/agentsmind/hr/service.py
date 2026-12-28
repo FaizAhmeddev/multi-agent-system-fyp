@@ -93,11 +93,25 @@ EMP_FIELDS = ("full_name", "email", "phone", "job_title", "department", "manager
 EMP_DATES = ("offer_date", "joining_date", "probation_end", "last_working_day")
 
 
+def clean_email(value: Any) -> str:
+    """An email address as typed or read from text, tidied ('<Sara@Mail.com>.' -> 'sara@mail.com') and checked.
+    Raises HRError when it is not a valid address, so a bad one never reaches payroll or the onboarding email."""
+    v = str(value or "").strip().strip("<>\"'()[]").rstrip(".,;:!?").strip().lower()
+    if not v:
+        return ""
+    from email_validator import EmailNotValidError, validate_email
+
+    try:
+        return validate_email(v, check_deliverability=False).normalized.lower()
+    except EmailNotValidError as exc:
+        raise HRError(f"'{value}' is not a valid email address ({exc}).") from exc
+
+
 def create_employee(db: Session, data: dict[str, Any], user: User | None = None) -> Employee:
     name = " ".join(str(data.get("full_name", "")).split())
     if len(name) < 2:
         raise HRError("The employee's full name is needed.")
-    email = str(data.get("email") or "").strip().lower()
+    email = clean_email(data.get("email"))
     if email:
         clash = db.scalar(select(Employee).where(func.lower(Employee.email) == email,
                                                  Employee.status.notin_(("separated", "withdrawn"))))
@@ -125,7 +139,7 @@ def _apply(e: Employee, data: dict[str, Any], db: Session) -> None:
             if k == "monthly_salary":
                 v = float(v or 0)
             elif k == "email":
-                v = str(v).strip().lower()
+                v = clean_email(v)
             elif k == "full_name":
                 v = " ".join(str(v).split())
             elif k == "status" and v not in ("offered", "onboarding", "active", "notice", "separated", "withdrawn"):
@@ -537,6 +551,8 @@ def separations(db: Session, start: date | None = None, end: date | None = None)
 
 def build_payroll(db: Session, month: str, user: User | None = None) -> PayrollRun:
     """Draft (or refresh a draft) payroll for YYYY-MM from employees, attendance and approved leave."""
+    from ..finance.service import apply_advances
+
     y, m = int(month[:4]), int(month[5:7])
     a, b = calc.month_bounds(y, m)
     run = db.scalar(select(PayrollRun).where(PayrollRun.month == month))
@@ -553,15 +569,17 @@ def build_payroll(db: Session, month: str, user: User | None = None) -> PayrollR
             continue
         if e.monthly_salary <= 0:
             continue
-        lines.append(calc.payroll_line(employee=employee_dict(e), year=y, month=m, policy=pol,
-                                       unpaid_leave_days=leave.get(e.id, {}).get("unpaid", 0.0),
-                                       absent_days=absent.get(e.id, 0)))
+        line = calc.payroll_line(employee=employee_dict(e), year=y, month=m, policy=pol,
+                                 unpaid_leave_days=leave.get(e.id, {}).get("unpaid", 0.0),
+                                 absent_days=absent.get(e.id, 0))
+        lines.append(apply_advances(db, line, month))  # salary advance and loan instalments due this month
     totals: dict[str, Any] = {}
     for ln in lines:
         t = totals.setdefault(ln["currency"], {"employees": 0, "gross": 0.0, "deductions": 0.0, "net": 0.0})
         t["employees"] += 1
         t["gross"] = calc.money(t["gross"] + ln["gross"])
-        t["deductions"] = calc.money(t["deductions"] + ln["proration"] + ln["leave_deduction"] + ln["eobi"] + ln["tax"])
+        t["deductions"] = calc.money(t["deductions"] + ln["proration"] + ln["leave_deduction"] + ln["eobi"] + ln["tax"]
+                                     + ln.get("advance_deduction", 0.0))
         t["net"] = calc.money(t["net"] + ln["net"])
     if run is None:
         run = PayrollRun(month=month, status="draft", created_by_user_id=user.id if user else None)
@@ -607,3 +625,46 @@ def sheets_for(db: Session, purpose: str | None = None) -> list[HRSheet]:
     if purpose:
         stmt = stmt.where(HRSheet.purpose == purpose)
     return list(db.scalars(stmt.order_by(HRSheet.purpose, HRSheet.name)))
+
+
+def create_letter_from_text(db: Session, kind: str, text: str, fields: dict[str, Any], *, employee: Employee,
+                            user: User | None = None, source: str = "") -> tuple[HRLetter, list[str]]:
+    """A letter from a template's text (for example the offer letter template kept in Drive), with each
+    {{field}} filled from the employee and `fields`. Returns the letter and the placeholders left unfilled."""
+    pol = get_policy(db)
+    f = letter_fields(employee, fields)
+    values = {k: (letters.fmt_date(v) if isinstance(v, date) else v) for k, v in f.items()
+              if isinstance(v, str | int | float | date)}
+    filled, missing = letters.fill_text(text, values)
+    company = pol["company"]
+    letter = letters.from_text(kind, filled, default_title=letters.KINDS.get(kind, kind.title()),
+                               recipient=[employee.full_name],
+                               signed_by={"signatory_name": company.get("signatory_name", ""),
+                                          "signatory_title": company.get("signatory_title", ""),
+                                          "company_name": company.get("name", "")})
+    lt = HRLetter(employee_id=employee.id, kind=kind, title=f"{letters.KINDS.get(kind, letter.title)}: "
+                  f"{employee.full_name}"[:300], recipient_name=employee.full_name[:200],
+                  recipient_email=(employee.email or "")[:254], status="draft",
+                  fields=_jsonable({**f, "template_source": source, "unfilled": missing}),
+                  created_by_user_id=user.id if user else None)
+    db.add(lt)
+    db.flush()
+    ref = f"HR/{kind.upper()[:4]}/{date.today().year}/{lt.id:04d}"
+    docx_path, pdf_path = letters.render(letter, pol["company"], f"{employee.code} {employee.full_name}", lt.id, ref)
+    lt.docx_path, lt.pdf_path = str(docx_path), str(pdf_path)
+    db.commit()
+    if user is not None:
+        audit(db, "hr.letter.create", actor_user_id=user.id, actor_email=user.email, target_type="letter",
+              target_id=lt.id, detail={"kind": kind, "employee_id": employee.id, "template": source})
+    return lt, missing
+
+
+def save_policy_pdf(db: Session, employee: Employee, title: str, text: str, n: int) -> str:
+    """A company policy document (read from Drive) saved as a PDF in the employee's HR documents folder, so it can
+    be attached to the onboarding email. Returns the PDF path."""
+    pol = get_policy(db)
+    doc = letters.from_text("policy", text, default_title=title)
+    folder = f"{employee.code} {employee.full_name}"
+    _docx, pdf = letters.out_paths(doc, folder, f"{letters._slug(title)}-{n}")
+    letters.render_pdf(doc, pol["company"], pdf, ref=f"Policy: {title}")
+    return str(pdf)

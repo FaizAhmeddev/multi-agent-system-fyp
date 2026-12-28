@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     lockout_max_attempts: int = Field(default=5, ge=3, le=20)
     lockout_minutes: int = Field(default=15, ge=1, le=1440)
     password_min_length: int = Field(default=12, ge=8, le=128)
+    # Self sign-up: new accounts wait for an administrator's approval before they can sign in.
+    signup_enabled: bool = True
+    signup_allowed_domains: str = ""  # comma-separated, e.g. "company.pk"; empty = any email domain
     password_reset_minutes: int = Field(default=30, ge=5, le=240)
 
     # First-run admin. Only read when the users table is empty.
@@ -65,13 +68,35 @@ class Settings(BaseSettings):
     workspace_mcp_token: SecretStr | None = None
     mcp_timeout_seconds: float = Field(default=15.0, ge=1, le=120)
     mcp_read_retries: int = Field(default=2, ge=0, le=5)
+    # where people outside AgentsMind reach it (policy acknowledgement links in emails)
+    app_public_url: str = "http://127.0.0.1:8000"
     it_portal_public_url: str = "http://127.0.0.1:8202"
     finance_portal_public_url: str = "http://127.0.0.1:8201"
 
-    # LLM. Empty key = sandbox mode: agents return output labeled "Simulated".
+    # LLM. No key = sandbox mode: agents return output labeled "Simulated".
+    # LLM_PROVIDER: openai | openrouter. Empty = OpenRouter when OPENROUTER_API_KEY is set, otherwise OpenAI.
+    llm_provider: str = ""
     openai_api_key: SecretStr | None = None
     openai_model: str = "gpt-4o-mini"
+    # OpenRouter (https://openrouter.ai): one key for many models, called through the same OpenAI-style API.
+    openrouter_api_key: SecretStr | None = None
+    openrouter_model: str = "openai/gpt-4o-mini"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+
+    # Performance (see docs/PERFORMANCE.md). 0 turns a cache off.
+    mcp_cache_seconds: float = Field(default=30.0, ge=0, le=3600)  # read-only MCP tool results
+    llm_cache_seconds: float = Field(default=3600.0, ge=0, le=86400)  # temperature-0 LLM answers
+    llm_max_input_tokens: int = Field(default=12000, ge=1000, le=200000)  # prompts are trimmed to fit
+    llm_max_output_tokens: int | None = Field(default=None, ge=64, le=32000)
+    parallel_workers: int = Field(default=6, ge=1, le=32)  # concurrent MCP reads / CV rubric calls
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+    @field_validator("llm_max_output_tokens", "openai_api_key", "openrouter_api_key", "finance_mcp_token", "it_mcp_token",
+                     "calendar_mcp_token", "workspace_mcp_token", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, v):
+        """`NAME=` (empty, as in .env.example or a blank Render variable) means "not set", not an invalid value."""
+        return None if isinstance(v, str) and not v.strip() else v
 
     @field_validator("timezone")
     @classmethod
@@ -91,9 +116,45 @@ class Settings(BaseSettings):
             v = "postgresql+psycopg://" + v[len("postgresql://"):]
         return v
 
+    @field_validator("llm_provider")
+    @classmethod
+    def _known_provider(cls, v: str) -> str:
+        v = (v or "").strip().lower()
+        if v not in ("", "openai", "openrouter"):
+            raise ValueError("LLM_PROVIDER must be openai or openrouter (or empty)")
+        return v
+
+    @staticmethod
+    def _secret(v: SecretStr | None) -> str:
+        return v.get_secret_value().strip() if v else ""
+
+    @property
+    def llm_provider_name(self) -> str:
+        """'openai' or 'openrouter': the one named in LLM_PROVIDER, else OpenRouter when only its key is set."""
+        if self.llm_provider:
+            return self.llm_provider
+        return "openrouter" if self._secret(self.openrouter_api_key) and not self._secret(self.openai_api_key) \
+            else "openai"
+
+    @property
+    def llm_key(self) -> str:
+        return self._secret(self.openrouter_api_key if self.llm_provider_name == "openrouter" else self.openai_api_key)
+
+    @property
+    def llm_model(self) -> str:
+        return self.openrouter_model if self.llm_provider_name == "openrouter" else self.openai_model
+
+    @property
+    def llm_base_url(self) -> str | None:
+        return self.openrouter_base_url if self.llm_provider_name == "openrouter" else None
+
+    @property
+    def llm_label(self) -> str:
+        return "OpenRouter" if self.llm_provider_name == "openrouter" else "OpenAI"
+
     @property
     def llm_configured(self) -> bool:
-        return bool(self.openai_api_key and self.openai_api_key.get_secret_value().strip())
+        return bool(self.llm_key)
 
     @property
     def is_sqlite(self) -> bool:

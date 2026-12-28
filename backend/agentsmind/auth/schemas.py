@@ -24,6 +24,8 @@ class UserOut(BaseModel):
     timezone: str
     last_login_at: datetime | None = None
     locked: bool = False
+    signup_status: str = ""
+    signup_note: str = ""
 
 
 class TokenOut(BaseModel):
@@ -52,6 +54,20 @@ class CreateUserIn(BaseModel):
     email: EmailStr
     full_name: str = Field(min_length=2, max_length=200)
     password: str = Field(min_length=1, max_length=256)
+    roles: list[str] = Field(min_length=1)
+
+
+class SignupIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: EmailStr
+    full_name: str = Field(min_length=2, max_length=200)
+    password: str = Field(min_length=1, max_length=256)
+    department: str = Field(default="employee", pattern="^(employee|hr|it|finance|documents)$")
+    reason: str = Field(default="", max_length=300)
+
+
+class ApproveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     roles: list[str] = Field(min_length=1)
 
 

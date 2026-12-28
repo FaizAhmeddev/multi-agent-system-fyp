@@ -4,7 +4,7 @@ import { Spinner } from "./components/ui/primitives";
 import { AdminPage } from "./features/admin/AdminPage";
 import { ApprovalsPage } from "./features/approvals/ApprovalsPage";
 import { AssistantPage } from "./features/assistant/AssistantPage";
-import { ForgotPage, LoginPage, ResetPage } from "./features/auth/AuthPages";
+import { ForgotPage, LoginPage, ResetPage, SignupPage } from "./features/auth/AuthPages";
 import { CommunicationsPage } from "./features/communications/CommunicationsPage";
 import { DocumentsPage } from "./features/documents/DocumentsPage";
 import { Forbidden, NotFound } from "./features/errors/ErrorPages";
@@ -30,16 +30,17 @@ const ROUTES: Route[] = [
   { path: "/approvals", page: () => <ApprovalsPage />, title: "Approvals" },
   { path: "/hr", page: () => <HRPage />, roles: ["hr"], title: "HR" },
   { path: "/hr/employees/:id", page: (p) => <HRPage employeeId={Number(p.id)} />, roles: ["hr"], title: "HR" },
-  { path: "/it", page: () => <ITPage />, title: "IT" },
+  { path: "/it", page: () => <ITPage />, roles: ["it"], title: "IT" },
   { path: "/finance", page: () => <FinancePage />, roles: ["finance"], title: "Finance" },
-  { path: "/documents", page: () => <DocumentsPage />, roles: ["hr", "it", "finance"], title: "Documents" },
-  { path: "/communications", page: () => <CommunicationsPage />, title: "Communications" },
+  { path: "/documents", page: () => <DocumentsPage />, roles: ["documents"], title: "Documents" },
+  { path: "/communications", page: () => <CommunicationsPage />, roles: [], title: "Communications" },
   { path: "/admin", page: () => <AdminPage />, roles: [], title: "Admin" },
   { path: "/settings", page: () => <SettingsPage />, title: "Settings" },
 ];
 
 const PUBLIC: Route[] = [
   { path: "/login", page: () => <LoginPage />, title: "Sign in" },
+  { path: "/signup", page: () => <SignupPage />, title: "Create an account" },
   { path: "/forgot-password", page: () => <ForgotPage />, title: "Reset your password" },
   { path: "/reset-password", page: () => <ResetPage />, title: "Choose a new password" },
 ];
@@ -58,7 +59,7 @@ export function App() {
   useEffect(() => {
     if (!ready) return;
     if (!user && !pub) navigate(`/login?next=${encodeURIComponent(path)}`, { replace: true });
-    if (user && path === "/login") navigate("/", { replace: true });
+    if (user && (path === "/login" || path === "/signup")) navigate("/", { replace: true });
   }, [ready, user, pub, path, navigate]);
 
   if (!ready) return <div className="p-8"><Spinner label="Starting AgentsMind" /></div>;

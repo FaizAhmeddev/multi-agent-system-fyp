@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from sqlalchemy import func, or_, select
@@ -14,14 +14,22 @@ from sqlalchemy.orm import Session
 from portal_common.core import EXT_FOR, new_token, safe_filename, sha256_hex, sniff_type, utcnow
 
 from .models import (
+    ACCOUNT_STATUSES,
+    ASSET_STATUSES,
     CATEGORIES,
     DEPARTMENTS,
+    DEV_ACCESS,
+    DEV_SOFTWARE,
     PRIORITIES,
+    STANDARD_ACCESS,
+    STANDARD_SOFTWARE,
     STATUSES,
     TRANSITIONS,
+    Asset,
     Attachment,
     AuditEvent,
     Comment,
+    CompanyAccount,
     Ticket,
     parse_ticket_number,
     response_time_text,
@@ -241,3 +249,156 @@ def assign(db: Session, number: str, assignee: str, *, actor: str) -> Ticket:
     _audit(db, actor, "ticket.assign", t.number, {"assignee": t.assignee})
     db.commit()
     return t
+
+
+# ── Inventory and company accounts ──────────────────────────────────────────
+
+# SYNTHETIC stock so a new installation has laptops to issue. Serial numbers are invented.
+SEED_LAPTOPS = [
+    ("Dell Latitude 5450", "Core i7, 16 GB RAM, 512 GB SSD, 14 inch", 16),
+    ("Dell Latitude 5450", "Core i7, 16 GB RAM, 512 GB SSD, 14 inch", 16),
+    ("Lenovo ThinkPad T14 Gen 5", "Core i7, 32 GB RAM, 1 TB SSD, 14 inch", 32),
+    ("Lenovo ThinkPad T14 Gen 5", "Core i7, 32 GB RAM, 1 TB SSD, 14 inch", 32),
+    ("HP EliteBook 840 G11", "Core i5, 16 GB RAM, 512 GB SSD, 14 inch", 16),
+    ("HP ProBook 450 G10", "Core i5, 8 GB RAM, 256 GB SSD, 15.6 inch", 8),
+    ("HP ProBook 450 G10", "Core i5, 8 GB RAM, 256 GB SSD, 15.6 inch", 8),
+    ("Apple MacBook Pro 14 (M3)", "Apple M3, 16 GB RAM, 512 GB SSD", 16),
+]
+
+
+def seed_inventory(db: Session) -> int:
+    """Add the synthetic laptop stock once, when the inventory is empty."""
+    if db.scalar(select(func.count(Asset.id))):
+        return 0
+    for i, (model, specs, ram) in enumerate(SEED_LAPTOPS, start=1):
+        db.add(Asset(tag=f"LT-{i:04d}", kind="laptop", model=model, specs=specs, ram_gb=ram,
+                     serial=f"SYN-{model.split()[0][:3].upper()}-{1000 + i}"))
+    db.commit()
+    return len(SEED_LAPTOPS)
+
+
+class AssignLaptopIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    employee_name: str = Field(min_length=2, max_length=200)
+    employee_email: EmailStr
+    department: str = Field(default="", max_length=80)
+    profile: Literal["developer", "standard"] = "standard"
+    software: list[Annotated[str, Field(max_length=80)]] = Field(default_factory=list, max_length=30)
+    access: list[Annotated[str, Field(max_length=80)]] = Field(default_factory=list, max_length=30)
+
+
+class AccountIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    full_name: str = Field(min_length=2, max_length=200)
+    personal_email: EmailStr | None = None
+    department: str = Field(default="", max_length=80)
+    job_title: str = Field(default="", max_length=200)
+    domain: str = Field(min_length=3, max_length=120, pattern=r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9-]+)+$")
+    profile: Literal["developer", "standard"] = "standard"
+    access: list[Annotated[str, Field(max_length=80)]] = Field(default_factory=list, max_length=30)
+
+
+def asset_out(a: Asset) -> dict[str, Any]:
+    return {"tag": a.tag, "kind": a.kind, "model": a.model, "specs": a.specs, "serial": a.serial, "ram_gb": a.ram_gb,
+            "status": a.status, "status_label": ASSET_STATUSES.get(a.status, a.status),
+            "assigned_to_name": a.assigned_to_name, "assigned_to_email": a.assigned_to_email,
+            "assigned_at": a.assigned_at.isoformat() if a.assigned_at else None, "software": list(a.software or []),
+            "access": list(a.access or [])}
+
+
+def account_out(c: CompanyAccount) -> dict[str, Any]:
+    note = ("Recorded in the IT directory. The mailbox itself must be created in Google Workspace by IT "
+            "(AgentsMind has no admin access).") if c.status == "mailbox_pending" else ""
+    return {"email": c.email, "full_name": c.full_name, "personal_email": c.personal_email,
+            "department": c.department, "job_title": c.job_title, "status": c.status,
+            "status_label": ACCOUNT_STATUSES.get(c.status, c.status), "access": list(c.access or []),
+            "created_at": c.created_at.isoformat(), "note": note}
+
+
+def list_assets(db: Session, *, status: str = "", kind: str = "", assigned_to_email: str = "") -> list[Asset]:
+    q = select(Asset).order_by(Asset.tag)
+    if status:
+        q = q.where(Asset.status == status)
+    if kind:
+        q = q.where(Asset.kind == kind)
+    if assigned_to_email:
+        q = q.where(func.lower(Asset.assigned_to_email) == assigned_to_email.lower())
+    return list(db.scalars(q))
+
+
+def assign_laptop(db: Session, data: AssignLaptopIn, *, actor: str, idempotency_key: str | None = None
+                  ) -> tuple[Asset, bool]:
+    """Issue a laptop from stock. Developers get the machine with the most memory; the same request (or the same
+    person) never gets a second laptop."""
+    if idempotency_key:
+        prior = db.scalar(select(Asset).where(Asset.idempotency_key == idempotency_key))
+        if prior is not None:
+            return prior, False
+    email = str(data.employee_email).lower()
+    held = db.scalar(select(Asset).where(Asset.status == "assigned", func.lower(Asset.assigned_to_email) == email,
+                                         Asset.kind == "laptop"))
+    if held is not None:
+        return held, False
+    stock = list(db.scalars(select(Asset).where(Asset.status == "in_stock", Asset.kind == "laptop")))
+    if not stock:
+        raise ServiceError(409, "out_of_stock", "No laptop is in stock. Add laptops to the inventory or order more.")
+    if data.profile == "developer":
+        fit = [a for a in stock if a.ram_gb >= 16] or stock
+        a = sorted(fit, key=lambda x: (-x.ram_gb, x.tag))[0]
+    else:
+        a = sorted(stock, key=lambda x: (x.ram_gb, x.tag))[0]
+    base_sw = DEV_SOFTWARE if data.profile == "developer" else STANDARD_SOFTWARE
+    base_ac = DEV_ACCESS if data.profile == "developer" else STANDARD_ACCESS
+    a.status, a.assigned_to_name, a.assigned_to_email, a.assigned_at = "assigned", data.employee_name, email, utcnow()
+    a.software = list(dict.fromkeys([*base_sw, *data.software]))
+    a.access = list(dict.fromkeys([*base_ac, *data.access]))
+    a.idempotency_key = idempotency_key
+    _audit(db, actor, "asset.assign", a.tag, {"to": email, "profile": data.profile})
+    db.commit()
+    return a, True
+
+
+def _local_part(full_name: str) -> str:
+    import unicodedata
+
+    plain = unicodedata.normalize("NFKD", full_name).encode("ascii", "ignore").decode().lower()
+    parts = [p for p in "".join(ch if ch.isalnum() or ch == " " else " " for ch in plain).split() if p]
+    if not parts:
+        raise ServiceError(422, "bad_name", "The name has no letters to build an email address from.")
+    return ".".join([parts[0], parts[-1]] if len(parts) > 1 else parts)
+
+
+def create_account(db: Session, data: AccountIn, *, actor: str, idempotency_key: str | None = None
+                   ) -> tuple[CompanyAccount, bool]:
+    """Record a company account (firstname.lastname@domain) in the IT directory. A taken address gets a number."""
+    if idempotency_key:
+        prior = db.scalar(select(CompanyAccount).where(CompanyAccount.idempotency_key == idempotency_key))
+        if prior is not None:
+            return prior, False
+    personal = str(data.personal_email).lower() if data.personal_email else ""
+    if personal:
+        same = db.scalar(select(CompanyAccount).where(CompanyAccount.personal_email == personal))
+        if same is not None:
+            return same, False
+    local, domain = _local_part(data.full_name), data.domain.lower()
+    email, n = f"{local}@{domain}", 1
+    while db.scalar(select(CompanyAccount.id).where(CompanyAccount.email == email)) is not None:
+        n += 1
+        email = f"{local}{n}@{domain}"
+    base_ac = DEV_ACCESS if data.profile == "developer" else STANDARD_ACCESS
+    c = CompanyAccount(email=email, full_name=data.full_name, personal_email=personal, department=data.department,
+                       job_title=data.job_title, status="mailbox_pending",
+                       access=list(dict.fromkeys([*base_ac, *data.access])), idempotency_key=idempotency_key)
+    db.add(c)
+    _audit(db, actor, "account.create", email, {"name": data.full_name})
+    db.commit()
+    return c, True
+
+
+def list_accounts(db: Session, *, q: str = "") -> list[CompanyAccount]:
+    stmt = select(CompanyAccount).order_by(CompanyAccount.created_at.desc())
+    if q:
+        like = f"%{q.lower()}%"
+        stmt = stmt.where(func.lower(CompanyAccount.full_name).like(like) | func.lower(CompanyAccount.email).like(like)
+                          | func.lower(CompanyAccount.personal_email).like(like))
+    return list(db.scalars(stmt))

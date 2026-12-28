@@ -126,3 +126,47 @@ class AuditEvent(Base):
     action: Mapped[str] = mapped_column(String(40), nullable=False)
     target: Mapped[str] = mapped_column(String(80), default="", nullable=False)
     detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+
+
+# ── Inventory and company accounts ──────────────────────────────────────────
+ASSET_STATUSES = {"in_stock": "In stock", "assigned": "Assigned", "repair": "In repair", "retired": "Retired"}
+ACCOUNT_STATUSES = {"mailbox_pending": "Mailbox to be created", "active": "Active", "disabled": "Disabled"}
+# What a developer laptop is prepared with, and the access a developer account gets.
+DEV_SOFTWARE = ["Python 3.12", "Visual Studio Code", "Git", "Docker Desktop", "PostgreSQL client", "Postman", "Slack"]
+DEV_ACCESS = ["GitHub organisation", "VPN", "Jira", "Staging servers (read only)"]
+STANDARD_SOFTWARE = ["Microsoft 365", "Google Chrome", "Slack"]
+STANDARD_ACCESS = ["VPN"]
+
+
+class Asset(Base):
+    __tablename__ = "assets"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tag: Mapped[str] = mapped_column(String(20), unique=True, nullable=False)  # LT-0001
+    kind: Mapped[str] = mapped_column(String(20), default="laptop", nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    specs: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    serial: Mapped[str] = mapped_column(String(60), unique=True, nullable=False)
+    ram_gb: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
+    status: Mapped[str] = mapped_column(String(12), index=True, default="in_stock", nullable=False)
+    assigned_to_name: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    assigned_to_email: Mapped[str] = mapped_column(String(254), index=True, default="", nullable=False)
+    assigned_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    software: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    access: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class CompanyAccount(Base):
+    __tablename__ = "company_accounts"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True, nullable=False)
+    full_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    personal_email: Mapped[str] = mapped_column(String(254), index=True, default="", nullable=False)
+    department: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    job_title: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="mailbox_pending", nullable=False)
+    access: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)

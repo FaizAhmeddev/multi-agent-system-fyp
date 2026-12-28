@@ -47,6 +47,20 @@ The **Roles** column is enforced by the gateway. Admins pass every role check, b
 | it_list_tickets | it-mcp | read | all staff (own tickets only, outside IT) | it |
 | it_update_ticket_status | it-mcp | write (approval) | it | it |
 | it_add_comment | it-mcp | write (approval) | all staff (own tickets only, outside IT) | it |
+| drive_save_file | workspace-mcp | write (approval) | hr, it, finance | documents |
+| documents_file | core | write (approval) | hr, it, finance | documents |
+| documents_policy_send | core | write (approval) | hr | documents |
+| documents_policy_remind | core | write (approval) | hr | documents |
+| finance_purchase_submit | core | write (approval) | all staff | finance |
+| finance_purchase_decide | core | write (approval) | finance (admin for the second step) | finance |
+| finance_purchase_order | core | write (approval) | finance | finance |
+| finance_advance_create | core | write (approval) | hr, finance | finance |
+| finance_invoice_create | core | write (approval) | finance | finance |
+| finance_certificates_issue | core | write (approval) | hr, finance | finance |
+| it_list_assets | it-mcp | read | it, hr | it, hr |
+| it_assign_laptop | it-mcp | write (approval) | it, hr | it, hr |
+| it_list_accounts | it-mcp | read | it, hr | it, hr |
+| it_create_account | it-mcp | write (approval) | it, hr | it, hr |
 | calendar_list_events | calendar-mcp | read | all staff | calendar |
 | calendar_check_availability | calendar-mcp | read | all staff | calendar, hr |
 | calendar_create_event | calendar-mcp | write (approval) | all staff | calendar, hr |
@@ -86,6 +100,27 @@ it-mcp:
 - `it_list_tickets(status?, priority?, category?, query?, requester_email?, page, page_size)` returns a `TicketsPage`.
 - `it_update_ticket_status(number, status, comment="", actor="")` returns a `Ticket`. Invalid moves are refused (409), and the error lists the allowed next statuses.
 - `it_add_comment(number, body, actor="")` returns a `Ticket`.
+- `it_list_assets(status?, assigned_to_email?, page, page_size)` returns an `AssetsPage` (laptops in the IT inventory).
+- `it_assign_laptop(full_name, email, profile=standard|developer, idempotency_key)` returns `{assigned, asset}`. A
+  developer gets the laptop with the most memory in stock, with the development software and access recorded; the same
+  person always gets the same laptop. 409 `out_of_stock` when no laptop is in stock.
+- `it_list_accounts(query?, page, page_size)` returns an `AccountsPage` (the company directory).
+- `it_create_account(full_name, personal_email, domain, department, job_title, profile, idempotency_key)` returns
+  `{created, account}`: `firstname.lastname@domain` (a number is added when taken), status `mailbox_pending` until IT
+  creates the mailbox in Google Workspace.
+
+- `drive_save_file(path, folder, name, idempotency_key)` returns `{id, name, path, web_link, simulated,
+  already_saved}`: files a document into a folder path such as `Finance/Invoices`, creating the folders when missing
+  (Google Drive), or into the sandbox Drive (`data/drive_filed/`) in demo mode. A different file with the same name
+  is never overwritten.
+
+The `core` tools run inside AgentsMind after approval (no MCP server): auto-filing (each file through
+`drive_save_file`), policy acknowledgement (emails through `gmail_send_email` as HR, one personal link each,
+`/api/public/policy-ack/<token>`), and the finance operations. Their sub-steps use short hashed idempotency keys, so a
+retried approval never files, emails or numbers anything twice.
+
+The four inventory and directory tools are the one seam HR shares with IT: HR onboarding issues the new joiner's
+laptop and company account. Every other `it_` tool stays with the IT agent.
 
 calendar-mcp (all times ISO 8601 with an offset; every result has `mode` and `simulated`):
 

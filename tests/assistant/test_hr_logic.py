@@ -95,8 +95,38 @@ def test_payroll_line_prorates_joiner_and_deducts_unpaid_leave():
     assert ln["gross"] == 160000 and ln["employed_days"] == 17
     assert ln["proration"] == round(14 * 160000 / 31, 2)
     assert ln["leave_deduction"] == round(160000 / 31, 2)
-    assert ln["net"] == round(160000 - ln["proration"] - ln["leave_deduction"], 2)
-    assert ln["tax"] == 0 and ln["tax_note"]  # tax is never invented
+    earned = 160000 - ln["proration"] - ln["leave_deduction"]
+    assert ln["tax"] == round(calc.slab_tax(earned * 12, pol["payroll"]["tax_slabs"]) / 12, 2)
+    assert ln["net"] == round(earned - ln["tax"], 2) and "FBR salaried slabs" in ln["tax_note"]
+
+
+@pytest.mark.parametrize("monthly,monthly_tax", [
+    (50000, 0.0),          # 600,000 a year: 0%
+    (100000, 500.0),       # 1,200,000: 1% of 600,000 = 6,000 a year
+    (150000, 6000.0),      # 1,800,000: 6,000 + 11% of 600,000 = 72,000 a year
+    (300000, 34666.67),    # 3,600,000: 316,000 + 25% of 400,000 = 416,000 a year
+    (750000, 177000.0),    # 9,000,000: 1,424,000 + 35% of 2,000,000 = 2,124,000 a year
+])
+def test_fbr_salaried_slabs_tax_year_2027(monthly, monthly_tax):
+    pol = merged(None)
+    assert round(calc.slab_tax(monthly * 12, pol["payroll"]["tax_slabs"]) / 12, 2) == monthly_tax
+
+
+def test_pay_breakdown_splits_gross_and_shows_every_figure():
+    pol = merged(None)
+    b = calc.pay_breakdown(155000, pol)
+    assert b["basic"] == 100000.0 and b["allowances"] == {"house_rent": 45000.0, "utilities": 10000.0}
+    assert b["annual_tax"] == 6000 + 0.11 * (155000 * 12 - 1200000)
+    assert b["net"] == round(155000 - b["monthly_tax"] - b["eobi"], 2) and b["eobi_note"]
+    pol["payroll"]["eobi_employee_amount"] = 407
+    assert calc.pay_breakdown(155000, pol)["net"] == round(155000 - b["monthly_tax"] - 407, 2)
+
+
+def test_a_flat_percent_saved_by_hr_still_wins():
+    pol = merged({"payroll": {"tax_withholding_percent": 5}})
+    assert calc.monthly_tax(100000, pol)[0] == 5000.0
+    pol = merged({"payroll": {"tax_mode": "none"}})
+    assert calc.monthly_tax(100000, pol)[0] == 0.0
 
 
 def test_final_settlement_lines():

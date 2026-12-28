@@ -52,7 +52,9 @@ The full list with comments is in `.env.example`.
 | `DATABASE_URL` | Default `sqlite:///data/agentsmind.db`. For PostgreSQL: `pip install -r requirements\postgres.txt` and `postgresql+psycopg://user:pass@host:5432/agentsmind` |
 | `TIMEZONE` | Default `Asia/Karachi`. Used to read "tomorrow at 3 pm" |
 | `QUEUE_BACKEND` | `db` (durable, default) or `memory` (tests only) |
-| `OPENAI_API_KEY`, `OPENAI_MODEL` | Empty means sandbox mode, with output labeled Simulated |
+| `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | OpenRouter: one key for many models (`openai/gpt-4o-mini`, `anthropic/claude-sonnet-4`, ...) |
+| `OPENAI_API_KEY`, `OPENAI_MODEL` | OpenAI directly. With neither key: sandbox mode, output labeled Simulated |
+| `LLM_PROVIDER` | `openai` or `openrouter`; only needed when both keys are set (default: OpenAI) |
 | `*_MCP_TOKEN`, `*_MCP_URL`, `*_MCP_PORT` | One bearer token per MCP server (generated). The core and the server read the same value |
 | `FINANCE_PORTAL_*`, `IT_PORTAL_*` | Portal API keys, session keys and staff admin accounts (generated) |
 | `CALENDAR_MODE`, `WORKSPACE_MODE` | `auto` (Google when signed in, otherwise sandbox), `sandbox` or `google` |
@@ -68,7 +70,10 @@ The assistant then uses the model to route requests with no clear match, to draf
 ## Connect Google (Calendar, Gmail, Drive)
 
 1. In Google Cloud Console, create or choose a project and enable three APIs: **Google Calendar API**, **Gmail API** and **Google Drive API**.
-2. Configure the OAuth consent screen. For a demo, External with yourself as a test user is enough.
+2. Configure the OAuth consent screen. For a demo, External with yourself as a test user is enough, **but** while
+   the app's publishing status is **Testing**, Google lets the sign-in expire after **7 days**. Click
+   **Publish app** (you can stay unverified for your own account; Google shows a warning screen once) so the
+   sign-in keeps working.
 3. Create an **OAuth client ID** of type **Desktop app**. Download the JSON and save it as `secrets\google_oauth_client.json`. The `secrets\` folder is gitignored.
 4. Run `.venv\Scripts\python scripts\google_oauth.py`. A browser opens; sign in and approve.
 
@@ -83,6 +88,21 @@ The assistant then uses the model to route requests with no clear match, to draf
 5. Restart `run_all.ps1`. Admin, then System, should show calendar-mcp and workspace-mcp as reachable, and cards no longer say Simulated.
 
 To go back to sandbox mode, set `CALENDAR_MODE=sandbox` and `WORKSPACE_MODE=sandbox`, or delete `data\google_token.enc`.
+
+### Calendar or Drive says "not connected" after it worked before
+
+The log (`logs\calendar-mcp.log`, `logs\workspace-mcp.log`) shows
+`invalid_grant: Token has been expired or revoked`. Google no longer accepts the saved sign-in: the OAuth app is
+still in **Testing** (7-day limit), access was removed at myaccount.google.com/permissions, or the password changed.
+
+AgentsMind now handles this without crashing: the dead token is moved to `data\google_token.enc.revoked`,
+calendar-mcp keeps running on the local calendar, Drive answers "not connected", and Settings > Connections and
+the launcher say a new sign-in is needed. To fix it:
+
+1. Google Cloud Console > APIs & Services > OAuth consent screen > **Publish app** (stops the weekly expiry).
+2. Sign in again: Settings > Connections > **Sign in to Google**, or `.venv\Scripts\python scripts\google_oauth.py`,
+   or just restart `Start-AgentsMind.bat` (it now detects the expired sign-in and opens the browser).
+3. Nothing else to restart: both servers pick up the new token on their next call.
 
 ## Backups
 

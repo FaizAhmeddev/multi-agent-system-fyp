@@ -103,7 +103,7 @@ def save(user_id: int, filename: str, data: bytes, *, kind: str = "upload") -> d
             "created_at": datetime.now(UTC).isoformat(timespec="seconds")}
     (d / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (d / "text.txt").write_text(text, encoding="utf-8")
-    return meta
+    return {**meta, "path": str((d / name).resolve())}  # same shape as load(): callers attach or email the file
 
 
 def load(user_id: int, aid: str) -> dict[str, Any] | None:

@@ -45,6 +45,7 @@ class Letter:
     closing: str = "Yours sincerely,"
     acknowledgement: str = ""
     fields: dict[str, Any] = field(default_factory=dict)
+    signature: bool = True  # False for documents such as policies: no closing or signatory block
 
 
 def fmt_date(d: date | str | None) -> str:
@@ -254,13 +255,14 @@ def render_docx(letter: Letter, company: dict[str, Any], path: Path, ref: str) -
         for a, b in letter.table:
             cells = t.add_row().cells
             cells[0].text, cells[1].text = str(a), str(b)
-    doc.add_paragraph()
-    doc.add_paragraph(letter.closing)
-    doc.add_paragraph("\n")
-    sig = letter.fields.get("signatory_name") or "______________________"
-    doc.add_paragraph(sig).paragraph_format.space_after = Pt(0)
-    doc.add_paragraph(letter.fields.get("signatory_title", "")).paragraph_format.space_after = Pt(0)
-    doc.add_paragraph(letter.fields.get("company_name", ""))
+    if letter.signature:
+        doc.add_paragraph()
+        doc.add_paragraph(letter.closing)
+        doc.add_paragraph("\n")
+        sig = letter.fields.get("signatory_name") or "______________________"
+        doc.add_paragraph(sig).paragraph_format.space_after = Pt(0)
+        doc.add_paragraph(letter.fields.get("signatory_title", "")).paragraph_format.space_after = Pt(0)
+        doc.add_paragraph(letter.fields.get("company_name", ""))
     if letter.acknowledgement:
         doc.add_paragraph()
         doc.add_paragraph(letter.acknowledgement)
@@ -343,12 +345,13 @@ def render_pdf(letter: Letter, company: dict[str, Any], path: Path, ref: str, do
                       colWidths=[70 * mm, 95 * mm])
             t.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.5, colors.grey), ("VALIGN", (0, 0), (-1, -1), "TOP")]))
             story.append(t)
-        story.append(Spacer(1, 8 * mm))
-        story.append(Paragraph(escape(letter.closing), body))
-        story.append(Spacer(1, 12 * mm))
-        for line in (letter.fields.get("signatory_name") or "______________________",
-                     letter.fields.get("signatory_title", ""), letter.fields.get("company_name", "")):
-            story.append(Paragraph(escape(line), body))
+        if letter.signature:
+            story.append(Spacer(1, 8 * mm))
+            story.append(Paragraph(escape(letter.closing), body))
+            story.append(Spacer(1, 12 * mm))
+            for line in (letter.fields.get("signatory_name") or "______________________",
+                         letter.fields.get("signatory_title", ""), letter.fields.get("company_name", "")):
+                story.append(Paragraph(escape(line), body))
         if letter.acknowledgement:
             story.append(Spacer(1, 10 * mm))
             story.append(Paragraph(escape(letter.acknowledgement), body))
@@ -362,3 +365,57 @@ def render(letter: Letter, company: dict[str, Any], folder_name: str, letter_id:
     render_docx(letter, company, docx_path, ref)
     render_pdf(letter, company, pdf_path, ref, docx_path)
     return docx_path, pdf_path
+
+
+# ---------------------------------------------------------------------------- documents from Drive
+
+TEMPLATE_FIELD = re.compile(r"\{\{\s*(\w+)\s*\}\}")
+
+
+def fill_text(text: str, values: dict[str, Any]) -> tuple[str, list[str]]:
+    """Replace {{field}} placeholders in a template's text. Returns the text and the placeholders left unfilled."""
+    missing: list[str] = []
+
+    def sub(m: re.Match) -> str:
+        v = values.get(m.group(1))
+        if v in (None, ""):
+            missing.append(m.group(1))
+            return m.group(0)
+        return str(v)
+    return TEMPLATE_FIELD.sub(sub, text), sorted(set(missing))
+
+
+def from_text(kind: str, text: str, *, default_title: str, recipient: list[str] | None = None,
+              signed_by: dict[str, Any] | None = None) -> Letter:
+    """A Letter from plain or Markdown text (a template from Drive after filling, or a policy document).
+
+    The first heading becomes the title; blank lines separate paragraphs; Markdown marks are removed."""
+    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").split("\n")]
+    title = default_title
+    for i, ln in enumerate(lines):
+        if ln.strip():
+            if ln.lstrip().startswith("#"):
+                title = ln.lstrip("# ").strip() or default_title
+                lines = lines[i + 1:]
+            break
+    paras, cur = [], []
+    for ln in lines:
+        clean = re.sub(r"\*\*(.+?)\*\*", r"\1", ln.strip()).lstrip("#").strip()
+        if not clean:
+            if cur:
+                paras.append(" ".join(cur))
+                cur = []
+            continue
+        if re.match(r"^[-*•]\s+", clean):
+            if cur:
+                paras.append(" ".join(cur))
+                cur = []
+            paras.append("• " + re.sub(r"^[-*•]\s+", "", clean))
+            continue
+        cur.append(clean)
+    if cur:
+        paras.append(" ".join(cur))
+    sig = dict(signed_by or {})
+    return Letter(kind=kind, title=title[:200], subject=title[:200], recipient=list(recipient or []), salutation="",
+                  paragraphs=paras, closing="Yours sincerely," if signed_by is not None else "",
+                  fields={**sig, "today": date.today()}, signature=signed_by is not None)
