@@ -2,13 +2,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { KeyRound, Plus, RefreshCw } from "../../components/icons";
 import { Dialog, TabPanel, Tabs } from "../../components/ui/overlays";
-import { Badge, Button, ErrorBox, Field, Input, PageHeader, Panel, SimulatedBadge, Spinner, Stat, Table } from "../../components/ui/primitives";
+import { Badge, Button, ErrorBox, Field, Input, Notice, PageHeader, Panel, SimulatedBadge, Spinner, Stat, Table } from "../../components/ui/primitives";
 import { api, ApiError, type User } from "../../lib/api";
 import { fmtDateTime, humanize } from "../../lib/format";
 import { useToast } from "../../lib/toast";
 import type { Page } from "../../lib/types";
+import { PerformanceTab } from "./PerformanceTab";
 
-const ROLES = ["admin", "hr", "it", "finance", "employee"];
+const ROLES = ["admin", "hr", "it", "finance", "documents", "employee"];
 
 function CreateUserDialog({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
@@ -48,10 +49,45 @@ function CreateUserDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
+function ApproveDialog({ user, onClose }: { user: User; onClose: () => void }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const asked = /Asked for (HR|IT|Finance)/.exec(user.signup_note ?? "")?.[1]?.toLowerCase();
+  const [roles, setRoles] = useState<string[]>([asked ?? "employee"]);
+  const m = useMutation({
+    mutationFn: () => api<User>(`/api/admin/users/${user.id}/approve`, { body: { roles } }),
+    onSuccess: () => { toast(`${user.email} can now sign in.`, "success"); void qc.invalidateQueries({ queryKey: ["admin", "users"] }); onClose(); },
+    onError: (e) => toast(e instanceof ApiError ? e.message : String(e), "error"),
+  });
+  const toggle = (r: string) => setRoles((s) => (s.includes(r) ? s.filter((x) => x !== r) : [...s, r]));
+  return (
+    <Dialog open onOpenChange={(v) => !v && onClose()} title={`Approve ${user.full_name}`} description={`${user.email}. ${user.signup_note ?? ""}`}
+      footer={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" busy={m.isPending} disabled={!roles.length} onClick={() => m.mutate()}>Approve</Button></>}>
+      <fieldset>
+        <legend className="mb-1.5 text-sm font-medium">Roles</legend>
+        <div className="flex flex-wrap gap-4">
+          {ROLES.map((r) => (
+            <label key={r} className="flex items-center gap-2 text-sm">
+              <input type="checkbox" className="size-4 accent-[var(--primary)]" checked={roles.includes(r)} onChange={() => toggle(r)} />
+              {humanize(r)}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+    </Dialog>
+  );
+}
+
 function UsersTab() {
   const qc = useQueryClient();
   const toast = useToast();
   const [creating, setCreating] = useState(false);
+  const [approving, setApproving] = useState<User | null>(null);
+  const reject = useMutation({
+    mutationFn: (id: number) => api<User>(`/api/admin/users/${id}/reject`, { method: "POST" }),
+    onSuccess: (u) => { toast(`${u.email}'s sign-up was rejected.`, "success"); void qc.invalidateQueries({ queryKey: ["admin", "users"] }); },
+    onError: (e) => toast(e instanceof ApiError ? e.message : String(e), "error"),
+  });
   const q = useQuery({ queryKey: ["admin", "users"], queryFn: () => api<Page<User>>("/api/admin/users?page_size=100") });
   const unlock = useMutation({
     mutationFn: (id: number) => api<{ message: string }>(`/api/admin/users/${id}/unlock`, { method: "POST" }),
@@ -62,6 +98,9 @@ function UsersTab() {
     <Panel title="Users" actions={<Button size="sm" variant="primary" icon={<Plus aria-hidden className="size-4" />} onClick={() => setCreating(true)}>Create user</Button>}>
       {q.isLoading && <Spinner />}
       {q.isError && <ErrorBox error={q.error} />}
+      {!!q.data?.items.filter((u) => u.signup_status === "pending").length && (
+        <div className="mb-4"><Notice tone="warning">{q.data.items.filter((u) => u.signup_status === "pending").length} sign-up request(s) waiting for your approval.</Notice></div>
+      )}
       {q.data && (
         <Table
           caption="Users"
@@ -69,9 +108,16 @@ function UsersTab() {
             { key: "full_name", header: "Name", render: (u: User) => <span><span className="font-medium">{u.full_name}</span><span className="block text-xs text-muted">{u.email}</span></span> },
             { key: "roles", header: "Roles", render: (u) => <span className="flex flex-wrap gap-1">{u.roles.map((r) => <Badge key={r}>{r}</Badge>)}</span> },
             { key: "last_login_at", header: "Last sign-in", render: (u) => (u.last_login_at ? fmtDateTime(u.last_login_at) : "Never") },
-            { key: "state", header: "State", render: (u) => (u.locked ? <Badge tone="danger">Locked</Badge> : u.is_active ? <Badge tone="success">Active</Badge> : <Badge>Inactive</Badge>) },
-            { key: "actions", header: "", className: "text-right", render: (u) => u.locked && (
-              <Button size="sm" icon={<KeyRound aria-hidden className="size-4" />} busy={unlock.isPending && unlock.variables === u.id} onClick={() => unlock.mutate(u.id)}>Unlock</Button>
+            { key: "state", header: "State", render: (u) => (u.signup_status === "pending"
+              ? <span><Badge tone="warning">Waiting for approval</Badge>{u.signup_note && <span className="mt-1 block text-xs text-muted">{u.signup_note}</span>}</span>
+              : u.signup_status === "rejected" ? <Badge tone="danger">Sign-up rejected</Badge>
+              : u.locked ? <Badge tone="danger">Locked</Badge> : u.is_active ? <Badge tone="success">Active</Badge> : <Badge>Inactive</Badge>) },
+            { key: "actions", header: "", className: "text-right", render: (u) => (
+              <span className="flex justify-end gap-2">
+                {u.signup_status === "pending" && <Button size="sm" variant="primary" onClick={() => setApproving(u)}>Approve</Button>}
+                {u.signup_status === "pending" && <Button size="sm" busy={reject.isPending && reject.variables === u.id} onClick={() => reject.mutate(u.id)}>Reject</Button>}
+                {u.locked && <Button size="sm" icon={<KeyRound aria-hidden className="size-4" />} busy={unlock.isPending && unlock.variables === u.id} onClick={() => unlock.mutate(u.id)}>Unlock</Button>}
+              </span>
             ) },
           ]}
           rows={q.data.items}
@@ -79,6 +125,7 @@ function UsersTab() {
         />
       )}
       {creating && <CreateUserDialog onClose={() => setCreating(false)} />}
+      {approving && <ApproveDialog user={approving} onClose={() => setApproving(null)} />}
     </Panel>
   );
 }
@@ -239,13 +286,15 @@ export function AdminPage() {
   const [tab, setTab] = useState("users");
   return (
     <div>
-      <PageHeader title="Admin" description="Users, system health, tool calls and the audit log." />
+      <PageHeader title="Admin" description="Users, system health, performance, tool calls and the audit log." />
       <Tabs value={tab} onValueChange={setTab} label="Admin sections" tabs={[
-        { value: "users", label: "Users" }, { value: "system", label: "System" }, { value: "calls", label: "Tool calls" },
+        { value: "users", label: "Users" }, { value: "system", label: "System" }, { value: "perf", label: "Performance" },
+        { value: "calls", label: "Tool calls" },
         { value: "audit", label: "Audit log" }, { value: "outbox", label: "Outbox" },
       ]}>
         <TabPanel value="users"><UsersTab /></TabPanel>
         <TabPanel value="system"><SystemTab /></TabPanel>
+        <TabPanel value="perf"><PerformanceTab /></TabPanel>
         <TabPanel value="calls"><ToolCallsTab /></TabPanel>
         <TabPanel value="audit"><AuditTab /></TabPanel>
         <TabPanel value="outbox"><OutboxTab /></TabPanel>

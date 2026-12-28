@@ -54,6 +54,61 @@ def describe(tool: str, r: dict[str, Any]) -> dict[str, Any]:
                           "url": f"/hr/employees/{r['employee_id']}"})
         for lt in (r.get("letters") or {}).values():
             links.append({"label": f"{lt['title']} (PDF)", "url": f"/api/hr/letters/{lt['id']}/pdf"})
+    elif tool == "documents_file":
+        files = r.get("filed", [])
+        ok = [f for f in files if f.get("status") == "ok"]
+        body = f"{len(ok)} of {len(files)} document(s) filed: " + "; ".join(
+            f"{f['name']} -> {f['folder']}" for f in ok) + "." + ("" if len(ok) == len(files) else " Failed: " + "; ".join(
+                f"{f['name']} ({f.get('error', '')})" for f in files if f.get("status") != "ok"))
+        if sim:
+            body += " (Simulated: filed in the sandbox Drive, data/drive_filed.)"
+        links += [{"label": f"Open {f['name']} in Drive", "url": f["web_link"]} for f in ok if f.get("web_link")]
+    elif tool == "documents_policy_send":
+        body = (f"{r.get('title')}: sent to {r.get('sent', 0)} of {r.get('total', 0)} employee(s), each with a "
+                f"personal acknowledgement link (due {r.get('due_date', '')}). Ask 'Who has read the "
+                f"{r.get('title')}?' to see who has confirmed.")
+        if r.get("failed"):
+            body += " Not sent: " + "; ".join(r["failed"])
+    elif tool == "documents_policy_remind":
+        body = (f"Reminder sent to {len(r.get('reminded', []))} person(s) about the {r.get('title')}"
+                + (f": {', '.join(r['reminded'])}." if r.get("reminded") else "."))
+        if r.get("failed"):
+            body += " Not sent: " + "; ".join(r["failed"])
+    elif tool in ("finance_purchase_submit", "finance_purchase_decide", "finance_purchase_order"):
+        pr = r.get("purchase_request", {})
+        nxt = {"submitted": "Finance approves next.", "finance_approved": "An administrator approves next.",
+               "approved": "Fully approved: Finance can now record the order.", "ordered":
+               f"Order recorded (PO {pr.get('order_ref')}).", "rejected": "The request was rejected."}
+        if tool == "finance_purchase_submit":
+            body = f"{pr.get('number')} raised: {pr.get('quantity')} x {pr.get('item')}, PKR {pr.get('total', 0):,.0f}. "
+        elif tool == "finance_purchase_decide":
+            body = f"{pr.get('number')} {r.get('decision', 'decided')} at the {r.get('step', '')} step. "
+        else:
+            body = f"{pr.get('number')}: "
+        body += nxt.get(pr.get("status", ""), "")
+        if r.get("already_done"):
+            body = f"{pr.get('number')} was already updated earlier; nothing changed."
+    elif tool == "finance_advance_create":
+        a = r.get("advance", {})
+        body = (f"{a.get('number')}: PKR {a.get('amount', 0):,.0f} {a.get('kind')} for {a.get('employee')} approved. "
+                f"Payroll deducts PKR {a.get('instalment', 0):,.0f} a month from {a.get('first_month')} to "
+                f"{a.get('last_month')}.")
+    elif tool == "finance_invoice_create":
+        inv = r.get("invoice", {})
+        body = (f"Tax invoice {inv.get('number')} for {inv.get('client')}: PKR {inv.get('amount', 0):,.2f} + "
+                f"{inv.get('tax_rate', 0):g}% sales tax PKR {inv.get('tax', 0):,.2f} = PKR {inv.get('total', 0):,.2f}.")
+        if inv.get("pdf"):
+            links.append({"label": f"Invoice {inv.get('number')} (PDF)", "url": inv["pdf"]})
+    elif tool == "finance_certificates_issue":
+        issued = r.get("issued", [])
+        body = (f"{len(issued)} salary certificate(s) for tax year {r.get('tax_year')} made; {r.get('emailed', 0)} "
+                "emailed.")
+        if r.get("failed"):
+            body += " Not emailed: " + "; ".join(r["failed"])
+        if r.get("projected"):
+            body += " Some months are projected (no approved payroll run yet), as marked on the PDFs."
+        links += [{"label": f"{c['employee']} ({c['number']})", "url": f"/api/finance/certificates/{c['id']}/pdf"}
+                  for c in issued[:10]]
     elif tool == "payroll_enroll_employee":
         p = r.get("person", {})
         body = f"{p.get('full_name')} was {'added to' if r.get('created') else 'already on'} payroll (record {p.get('id')})."

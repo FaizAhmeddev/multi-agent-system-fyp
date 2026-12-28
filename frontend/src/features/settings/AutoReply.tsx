@@ -11,6 +11,7 @@ interface AutoReply {
   mode: Mode;
   interval_minutes: number;
   instructions: string;
+  signature: string;
   max_per_run: number;
   max_per_day: number;
   enabled_at: string | null;
@@ -30,9 +31,9 @@ export function AutoReplyPanel() {
   const toast = useToast();
   const allowed = has("admin") || has("hr");
   const q = useQuery({ queryKey: ["auto-reply"], queryFn: () => api<AutoReply>("/api/settings/auto-reply"), enabled: allowed });
-  const [f, setF] = useState({ mode: "off" as Mode, interval_minutes: 5, instructions: "" });
+  const [f, setF] = useState({ mode: "off" as Mode, interval_minutes: 5, instructions: "", signature: "" });
   useEffect(() => {
-    if (q.data) setF({ mode: q.data.mode, interval_minutes: q.data.interval_minutes, instructions: q.data.instructions });
+    if (q.data) setF({ mode: q.data.mode, interval_minutes: q.data.interval_minutes, instructions: q.data.instructions, signature: q.data.signature ?? "" });
   }, [q.data]);
   const save = useMutation({
     mutationFn: () => api<AutoReply>("/api/settings/auto-reply", { method: "PUT", body: f }),
@@ -70,8 +71,11 @@ export function AutoReplyPanel() {
           <Field label="Check the inbox every (minutes)">
             {(id) => <Input id={id} type="number" min={1} max={240} value={f.interval_minutes} onChange={(e) => setF({ ...f, interval_minutes: Number(e.target.value) || 5 })} />}
           </Field>
-          <Field label="What the replies should say" hint="The model writes each reply from this and the email it answers. It never adds facts, prices or promises you did not give.">
+          <Field label="What the replies should say" hint="You can describe different cases (for example: CVs, office questions, irrelevant emails). Each email is sorted into one case and gets only the reply for that case. No facts, prices or promises are added.">
             {(id, dsc) => <Textarea id={id} aria-describedby={dsc} rows={3} maxLength={1000} value={f.instructions} onChange={(e) => setF({ ...f, instructions: e.target.value })} />}
+          </Field>
+          <Field label="Sign replies as" hint="For example: HR Team, Acme Pvt Ltd. Leave empty to sign with your company name from HR settings.">
+            {(id, dsc) => <Input id={id} aria-describedby={dsc} maxLength={120} value={f.signature} onChange={(e) => setF({ ...f, signature: e.target.value })} />}
           </Field>
           {f.mode === "send" && <Notice tone="warning">Replies go out from your Gmail without asking. Only emails that arrive after you save are answered, each once; no-reply, newsletter and your own emails are skipped; at most {d.max_per_day} per day.</Notice>}
           <div className="flex flex-wrap gap-2">

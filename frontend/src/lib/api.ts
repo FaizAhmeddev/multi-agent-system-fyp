@@ -13,6 +13,8 @@ export interface User {
   timezone: string;
   last_login_at: string | null;
   locked: boolean;
+  signup_status?: string;
+  signup_note?: string;
 }
 
 interface TokenOut {

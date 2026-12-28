@@ -23,6 +23,7 @@ ROLE_DESCRIPTIONS = {
     "hr": "HR department: candidates, onboarding, policy",
     "it": "IT department: tickets and support",
     "finance": "Finance department: people, payroll, payments",
+    "documents": "Documents team: company Drive, filing, document vault and policies",
     "employee": "Assistant and own items only",
 }
 
@@ -89,6 +90,85 @@ def create_user(db: Session, *, email: str, full_name: str, password: str, roles
           ip=ip, detail={"email": email, "roles": sorted(roles)}, commit=False)
     db.commit()
     return user
+
+
+# ── Self sign-up (approved by an administrator) ──────────────────────────────
+
+DEPARTMENT_LABEL = {"employee": "Employee", "hr": "HR", "it": "IT", "finance": "Finance"}
+_SIGNUPS: dict[str, list[float]] = {}  # ip -> recent sign-up times (in-process rate limit)
+SIGNUPS_PER_HOUR = 5
+
+
+def _signup_rate_ok(ip: str) -> bool:
+    import time
+
+    now = time.monotonic()
+    recent = [t for t in _SIGNUPS.get(ip or "-", []) if now - t < 3600]
+    _SIGNUPS[ip or "-"] = recent
+    if len(recent) >= SIGNUPS_PER_HOUR:
+        return False
+    recent.append(now)
+    return True
+
+
+def signup(db: Session, *, email: str, full_name: str, password: str, department: str, reason: str,
+           ip: str = "") -> User | None:
+    """Create an account that cannot sign in until an administrator approves it and chooses its role.
+
+    The answer is the same whether or not the email is already registered, so the form cannot be used to find
+    out who has an account."""
+    s = get_settings()
+    if not s.signup_enabled:
+        raise AuthError("signup_disabled", "Sign-up is turned off. Ask an administrator for an account.", status=403)
+    email = normalise_email(email)
+    domains = [d.strip().lower().lstrip("@") for d in s.signup_allowed_domains.split(",") if d.strip()]
+    if domains and email.rsplit("@", 1)[-1] not in domains:
+        raise AuthError("email_domain", f"Use your work email address ({', '.join('@' + d for d in domains)}).",
+                        status=422)
+    validate_new_password(password, email)
+    if not _signup_rate_ok(ip):  # counted after validation: fixing a weak password is not a new request
+        raise AuthError("too_many_requests", "Too many sign-up requests from this network. Try again later.",
+                        status=429)
+    if db.scalar(select(User).where(User.email == email)):
+        audit(db, "user.signup", actor_email=email, outcome="denied", ip=ip, detail={"reason": "email_taken"})
+        return None
+    role_map = ensure_roles(db)
+    note = f"Asked for {DEPARTMENT_LABEL.get(department, 'Employee')} access" + (f": {reason.strip()}" if reason.strip()
+                                                                                else "")
+    user = User(email=email, full_name=full_name.strip(), password_hash=hash_password(password), is_active=False,
+                roles=[role_map["employee"]], timezone=s.timezone, signup_status="pending", signup_note=note[:500])
+    db.add(user)
+    db.flush()
+    audit(db, "user.signup", actor_user_id=user.id, actor_email=email, target_type="user", target_id=user.id, ip=ip,
+          detail={"department": department}, commit=False)
+    db.commit()
+    return user
+
+
+def decide_signup(db: Session, target: User, actor: User, *, approve: bool, roles: list[str] | None = None,
+                  ip: str = "") -> User:
+    from ..mailer import send_system_email
+
+    if target.signup_status != "pending":
+        raise AuthError("not_pending", "This account is not waiting for approval.", status=409)
+    if approve:
+        unknown = set(roles or []) - set(ROLE_NAMES)
+        if unknown or not roles:
+            raise AuthError("unknown_role", "Choose at least one valid role.", status=422)
+        role_map = ensure_roles(db)
+        target.roles = [role_map[r] for r in roles]
+        target.is_active, target.signup_status = True, "approved"
+        send_system_email(db, to=target.email, subject="Your AgentsMind account is approved",
+                          body=f"Dear {target.full_name},\n\nYour AgentsMind account has been approved "
+                               f"({', '.join(sorted(roles))}). You can now sign in with the email and password you "
+                               "chose.\n\nRegards,\nAgentsMind", purpose="signup_approved")
+    else:
+        target.is_active, target.signup_status = False, "rejected"
+    audit(db, "user.signup_approved" if approve else "user.signup_rejected", actor_user_id=actor.id,
+          actor_email=actor.email, target_type="user", target_id=target.id, ip=ip,
+          detail={"email": target.email, "roles": sorted(roles or [])}, commit=False)
+    db.commit()
+    return target
 
 
 def bootstrap_first_admin(db: Session) -> User | None:
@@ -167,7 +247,13 @@ def login(db: Session, email: str, password: str, *, ip: str = "", user_agent: s
 
     if not user.is_active:
         audit(db, "auth.login", actor_user_id=user.id, actor_email=user.email, outcome="denied", ip=ip,
-              detail={"reason": "inactive"})
+              detail={"reason": user.signup_status or "inactive"})
+        if user.signup_status == "pending":
+            raise AuthError("pending_approval", "Your account is waiting for an administrator's approval. You will "
+                                                "get an email when it is approved.", status=403)
+        if user.signup_status == "rejected":
+            raise AuthError("signup_rejected", "Your sign-up request was not approved. Contact an administrator.",
+                            status=403)
         raise AuthError("inactive", "This account is deactivated. Contact an administrator.", status=403)
 
     user.failed_login_count = 0

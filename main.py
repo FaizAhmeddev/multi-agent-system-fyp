@@ -179,11 +179,18 @@ def google_signin(env: dict[str, str]) -> None:
     if not client.is_file():
         say("Google: no OAuth client file yet (Calendar, Drive and Sheets stay local). See docs/DEPLOYMENT.md.")
         return
+    # check=True asks Google once whether the saved sign-in still works (exit 4 = expired or revoked)
     need = run([str(VPY), "-c", "import sys; sys.path.insert(0, '.'); from mcp_servers.common import load_env; "
-                                "load_env(); from mcp_servers.google_common import status; s = status(); "
-                                "sys.exit(0 if s['signed_in'] and not s['missing'] else 3)"], check=False, quiet=True)
+                                "load_env(); from mcp_servers.google_common import status; s = status(check=True); "
+                                "sys.exit(0 if s['signed_in'] and not s['missing'] else 4 if s['needs_reauth'] else 3)"],
+               check=False, quiet=True)
     if need == 0:
         return
+    if need == 4:
+        say("Google: the saved sign-in expired or was revoked, so Calendar and Drive were not connected. "
+            "Signing in again now.")
+        say("Tip: if this happens every week, publish the OAuth app (Google Cloud Console > OAuth consent screen > "
+            "Publish app). Apps left in 'Testing' get Google sign-ins that expire after 7 days.")
     step("Google sign-in (once): a browser window opens; sign in and allow access")
     if not token.exists():
         say("This gives AgentsMind access to your Calendar, Drive (read, plus files it creates) and Sheets.")
@@ -356,7 +363,9 @@ def public_link(procs: dict[str, subprocess.Popen], env: dict[str, str] | None =
 
 
 def status_line(env: dict[str, str]) -> None:
-    llm = "connected" if env.get("OPENAI_API_KEY") else "not set (answers are labeled Simulated)"
+    llm = ("connected (OpenRouter)" if env.get("OPENROUTER_API_KEY") and (env.get("LLM_PROVIDER", "").lower() == "openrouter"
+                                                                     or not env.get("OPENAI_API_KEY"))
+           else "connected (OpenAI)" if env.get("OPENAI_API_KEY") else "not set (answers are labeled Simulated)")
     mail = f"{env.get('GMAIL_EMAIL')} (app password)" if env.get("GMAIL_EMAIL") and env.get("GMAIL_APP_PASSWORD") \
         else "not connected"
     google = "signed in" if (DATA / "google_token.enc").exists() else "not signed in"

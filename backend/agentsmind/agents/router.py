@@ -79,9 +79,17 @@ def get_run(run_id: int, user: User = Depends(get_current_user), db: Session = D
 
 # ── approvals ────────────────────────────────────────────────────────────────
 
-def _appr_out(a: Approval) -> dict:
+def _can_decide(a: Approval, user: User) -> bool:
+    if "admin" in user.role_names:
+        return True
+    return a.requested_by_user_id == user.id and not a.approver_role
+
+
+def _appr_out(a: Approval, user: User | None = None, requester: str = "") -> dict:
     return {"id": a.id, "agent": a.agent, "tool": a.tool, "risk": a.risk, "summary": a.summary,
             "arguments": a.arguments, "status": a.status, "result": a.result,
+            "approver_role": a.approver_role or "", "requested_by": requester,
+            "can_decide": _can_decide(a, user) if user is not None else False,
             "created_at": a.created_at.isoformat(), "decided_at": a.decided_at.isoformat() if a.decided_at else None}
 
 
@@ -96,7 +104,10 @@ def list_approvals(status: str | None = Query(None, pattern="^(pending|approved|
         q = q.where(Approval.status == status)
     total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
     rows = db.scalars(q.order_by(Approval.id.desc()).offset((page - 1) * page_size).limit(page_size)).all()
-    return {"items": [_appr_out(a) for a in rows], "total": total, "page": page, "page_size": page_size}
+    ids = {a.requested_by_user_id for a in rows}
+    emails = {u.id: u.email for u in db.scalars(select(User).where(User.id.in_(ids)))} if ids else {}
+    return {"items": [_appr_out(a, user, emails.get(a.requested_by_user_id, "")) for a in rows], "total": total,
+            "page": page, "page_size": page_size}
 
 
 class DecisionIn(BaseModel):
@@ -110,6 +121,9 @@ def _load_for_decision(db: Session, approval_id: int, user: User) -> Approval:
         raise HTTPException(404, detail={"code": "not_found", "message": "Approval not found."})
     if a.status != "pending":
         raise HTTPException(409, detail={"code": "already_decided", "message": f"This action is already {a.status}."})
+    if not _can_decide(a, user):  # a request into another department: an administrator decides it
+        raise HTTPException(403, detail={"code": "admin_approval_required",
+                                         "message": "This request is waiting for an administrator's approval."})
     return a
 
 
@@ -132,7 +146,7 @@ def approve(approval_id: int, body: DecisionIn, request: Request, user: User = D
     from ..assistant.results import describe
 
     shown = describe(a.tool, outcome.result) if outcome.status == "ok" else None
-    return {"approval": _appr_out(a), "outcome": {"status": outcome.status, "error": outcome.error,
+    return {"approval": _appr_out(a, user), "outcome": {"status": outcome.status, "error": outcome.error,
                                                    "code": outcome.code, "result": shown}}
 
 
@@ -145,4 +159,4 @@ def reject(approval_id: int, body: DecisionIn, request: Request, user: User = De
     db.commit()
     audit(db, "approval.rejected", actor_user_id=user.id, actor_email=user.email, ip=client_ip(request),
           target_type="approval", target_id=a.id, detail={"tool": a.tool, "reason": body.reason})
-    return {"approval": _appr_out(a)}
+    return {"approval": _appr_out(a, user)}

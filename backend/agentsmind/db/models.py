@@ -23,7 +23,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base, TimestampMixin, UTCDateTime, utcnow
 
-ROLE_NAMES = ("admin", "hr", "it", "finance", "employee")
+ROLE_NAMES = ("admin", "hr", "it", "finance", "documents", "employee")
 
 user_roles = Table(
     "user_roles",
@@ -52,6 +52,9 @@ class User(TimestampMixin, Base):
     last_login_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     password_changed_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Karachi", nullable=False)
+    # self sign-up: "" (created by an admin), pending, approved or rejected; and what the person asked for
+    signup_status: Mapped[str] = mapped_column(String(20), default="", server_default="", nullable=False)
+    signup_note: Mapped[str] = mapped_column(String(500), default="", server_default="", nullable=False)
 
     roles: Mapped[list[Role]] = relationship(secondary=user_roles, lazy="selectin")
 
@@ -166,6 +169,9 @@ class Approval(TimestampMixin, Base):
     idempotency_key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     result: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    # "" = the requester decides; "admin" = a request into another department (HR raising an IT ticket):
+    # only an administrator may approve or reject it.
+    approver_role: Mapped[str] = mapped_column(String(16), default="", server_default="", nullable=False)
 
 
 class ToolCall(Base):
@@ -260,4 +266,4 @@ class QueueTask(Base):
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
-from . import hr_models  # noqa: E402,F401  (HR tables share this metadata)
+from . import hr_models, ops_models  # noqa: E402,F401  (HR, document and finance tables share this metadata)

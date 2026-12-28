@@ -25,6 +25,7 @@ class ApprovalInfo:
     summary: str
     details: list[Detail] = field(default_factory=list)
     confirm_text: str = ""  # destructive: the user must tick/type this to confirm
+    approver: str = ""  # "admin": sent to an administrator; the requester cannot approve it
 
 
 @dataclass

@@ -3,6 +3,7 @@
 {% block nav %}
   {% if user %}
   <a href="/staff/tickets" {% if nav == 'tickets' %}aria-current="page"{% endif %}>Tickets</a>
+  <a href="/staff/inventory" {% if nav == 'inventory' %}aria-current="page"{% endif %}>Inventory and accounts</a>
   <a href="/">Complaint form</a>
   {% else %}
   <a href="/" aria-current="page">Raise a complaint</a>

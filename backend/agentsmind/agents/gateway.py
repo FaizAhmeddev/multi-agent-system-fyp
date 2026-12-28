@@ -25,7 +25,7 @@ from ..audit import audit
 from ..db.base import utcnow
 from ..db.models import Approval, ToolCall, User
 from ..log_config import redact
-from ..rbac import has_any
+from ..rbac import approver_for, has_any
 from .catalog import AGENT_TOOLS, READ, TOOLS
 
 log = logging.getLogger("agentsmind.tools")
@@ -65,6 +65,7 @@ class ToolOutcome:
     error: str = ""
     code: str = ""
     approval_id: int | None = None
+    approver: str = ""  # "admin" when an administrator must decide the approval
 
 
 def _canonical(args: dict[str, Any]) -> str:
@@ -150,13 +151,18 @@ def call_tool(db: Session, *, agent: str, tool: str, args: dict[str, Any], user:
                     key = f"{key[:40]}-{int(time.time())}"
                 appr = Approval(requested_by_user_id=user.id, agent=agent, tool=tool, risk=spec.risk,
                                 summary=(summary or f"{tool} requested by {agent} agent")[:500],
-                                arguments=args, status="pending", idempotency_key=key, result={})
+                                arguments=args, status="pending", idempotency_key=key, result={},
+                                approver_role=approver_for(user.role_names, agent, tool, spec.roles))
                 db.add(appr)
                 db.commit()
                 audit(db, "approval.requested", actor_user_id=user.id, actor_email=user.email, ip=ip,
                       target_type="approval", target_id=appr.id, detail={"tool": tool, "risk": spec.risk})
             _log_call(db, agent=agent, tool=tool, user=user, args=args, status="approval_required",
                       approval_id=appr.id)
+            if appr.approver_role:
+                return ToolOutcome(status="approval_required", tool=tool, approval_id=appr.id,
+                                   code="approval_required", approver=appr.approver_role,
+                                   error="This request was sent to an administrator for approval.")
             return ToolOutcome(status="approval_required", tool=tool, approval_id=appr.id,
                                code="approval_required", error="This action needs your approval first.")
         appr = db.get(Approval, approval_id)
@@ -195,6 +201,10 @@ def call_tool(db: Session, *, agent: str, tool: str, args: dict[str, Any], user:
             msg = str(exc) if getattr(exc, "code", None) else f"{type(exc).__name__}: {exc}"
             outcome = ToolOutcome(status="error", tool=tool, code=code, error=msg)
     ms = int((time.perf_counter() - start) * 1000)
+    if fn is not None:
+        from .. import perf
+
+        perf.record("tool", tool, ms, ok=outcome.status == "ok")
     if spec.risk != READ:
         appr.status = "executed" if outcome.status == "ok" else "failed"
         appr.result = outcome.result if outcome.status == "ok" else {"error": outcome.error}
@@ -203,3 +213,64 @@ def call_tool(db: Session, *, agent: str, tool: str, args: dict[str, Any], user:
     _log_call(db, agent=agent, tool=tool, user=user, args=exec_args, status=outcome.status, error=outcome.error,
               latency_ms=ms, approval_id=outcome.approval_id, idempotency_key=idem)
     return outcome
+
+
+def call_tools_parallel(db: Session, *, agent: str, calls: list[tuple[str, dict[str, Any]]], user: User,
+                        ip: str = "") -> list[ToolOutcome]:
+    """Run several READ tools at once. Same checks and logging as call_tool, in the same order.
+
+    Only the executors (network calls to MCP servers) run on worker threads; every database
+    read and write (checks, ToolCall rows, audit) stays on this thread, because a SQLAlchemy
+    Session must not be shared between threads. A write tool in `calls` is not run in
+    parallel: it goes through call_tool on its own, so it still gets its approval card.
+    """
+    from .. import perf
+
+    outcomes: list[ToolOutcome | None] = [None] * len(calls)
+    jobs: list[tuple[int, str, dict[str, Any], Executor]] = []
+    for i, (tool, args) in enumerate(calls):
+        spec = TOOLS.get(tool)
+        if spec is None or spec.risk != READ or tool == "it_add_comment":
+            outcomes[i] = call_tool(db, agent=agent, tool=tool, args=args, user=user, ip=ip)
+            continue
+        if tool not in AGENT_TOOLS.get(agent, frozenset()):
+            outcomes[i] = _deny(db, agent=agent, tool=tool, user=user, args=args, code="not_allowed_for_agent",
+                                message=f"The {agent} agent is not allowed to use {tool}.", ip=ip)
+            continue
+        if not has_any(user.role_names, spec.roles):
+            outcomes[i] = _deny(db, agent=agent, tool=tool, user=user, args=args, code="role_forbidden",
+                                message=f"Your role cannot use {tool}.", ip=ip)
+            continue
+        scoped = _scope_args(tool, args, user)
+        fn = EXECUTORS.get(tool)
+        if fn is None:
+            outcomes[i] = ToolOutcome(status="error", tool=tool, code="tool_unavailable",
+                                      error=f"{tool} is not connected. Set its MCP server URL and token in .env and "
+                                            "start the server.")
+            _log_call(db, agent=agent, tool=tool, user=user, args=scoped, status="error", error=outcomes[i].error)
+            continue
+        jobs.append((i, tool, scoped, fn))
+
+    def run(job: tuple[int, str, dict[str, Any], Executor]) -> tuple[dict[str, Any], int]:
+        _, _, a, f = job
+        start = time.perf_counter()
+        res = f(a, "")
+        return res, int((time.perf_counter() - start) * 1000)  # a failed call is logged with 0 ms
+
+    results = perf.run_parallel(run, jobs)
+    for (i, tool, scoped, _), res in zip(jobs, results, strict=True):
+        ms = 0
+        if isinstance(res, LookupError):
+            out = ToolOutcome(status="error", tool=tool, code="not_found", error=str(res))
+        elif isinstance(res, BaseException):
+            code = getattr(res, "code", "") or "tool_error"
+            msg = str(res) if getattr(res, "code", None) else f"{type(res).__name__}: {res}"
+            out = ToolOutcome(status="error", tool=tool, code=code, error=msg)
+        else:
+            result, ms = res
+            out = (ToolOutcome(status="ok", tool=tool, result=result) if _visible(tool, result, user) else
+                   ToolOutcome(status="error", tool=tool, code="not_found", error=f"No ticket {scoped.get('number', '')}."))
+        perf.record("tool", tool, ms, ok=out.status == "ok")
+        _log_call(db, agent=agent, tool=tool, user=user, args=scoped, status=out.status, error=out.error, latency_ms=ms)
+        outcomes[i] = out
+    return [o for o in outcomes if o is not None]

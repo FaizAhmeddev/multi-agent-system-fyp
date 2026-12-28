@@ -24,12 +24,12 @@ def test_seed_is_synthetic_idempotent_and_has_no_fixed_passwords(db_url, tmp_pat
     assert seed.main(["--demo"]) == 0  # re-run is safe
     db.expire_all()
     users = db.scalars(select(User)).all()
-    assert len(users) == 5  # admin + 4 demo
+    assert len(users) == 6  # admin + 5 demo
     assert all(u.email.endswith("@example.com") for u in users)
     assert len(db.scalars(select(Candidate)).all()) == 5
     creds = (tmp_path / "data" / "seed_credentials.txt").read_text().splitlines()
     pws = [line.split("\t")[2] for line in creds]
-    assert len(set(pws)) == 4 and all(len(p) == 23 for p in pws)
+    assert len(set(pws)) == 5 and all(len(p) == 23 for p in pws)
     assert "skip user" not in first
 
 
@@ -40,5 +40,5 @@ def test_seed_credentials_file_can_be_redirected(db_url, tmp_path, monkeypatch):
     other = tmp_path / "gate-live-credentials.txt"
     monkeypatch.setenv("AGENTSMIND_SEED_CREDENTIALS", str(other))
     assert seed.main(["--demo"]) == 0
-    assert len(other.read_text().splitlines()) == 4
+    assert len(other.read_text().splitlines()) == 5
     assert not (tmp_path / "data" / "seed_credentials.txt").exists()

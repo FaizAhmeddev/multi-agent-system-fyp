@@ -1,0 +1,45 @@
+{% extends "layout.html" %}
+{% block title %}Inventory and accounts - {{ portal_name }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><div class="crumbs">IT Helpdesk</div><h1>Inventory and accounts</h1></div>
+</div>
+<h2>Laptops <span class="hint">({{ in_stock }} in stock of {{ assets|length }})</span></h2>
+<div class="table-wrap">
+<table class="data">
+  <thead><tr><th>Tag</th><th>Model</th><th>Status</th><th>Assigned to</th><th>Software and access</th></tr></thead>
+  <tbody>
+  {% for a in assets %}
+    <tr>
+      <td class="mono">{{ a.tag }}<div class="hint">{{ a.serial }}</div></td>
+      <td>{{ a.model }}<div class="hint">{{ a.specs }}</div></td>
+      <td><span class="badge {{ 'warn' if a.status == 'assigned' else '' }}">{{ a.status_label }}</span></td>
+      <td>{% if a.assigned_to_email %}{{ a.assigned_to_name }}<div class="hint">{{ a.assigned_to_email }}</div>{% else %}-{% endif %}</td>
+      <td>{% if a.software %}{{ a.software|join(', ') }}<div class="hint">{{ a.access|join(', ') }}</div>{% else %}-{% endif %}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5" class="empty">No laptops in the inventory.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<h2>Company accounts</h2>
+<div class="table-wrap">
+<table class="data">
+  <thead><tr><th>Company email</th><th>Name</th><th>Department</th><th>Status</th><th>Access</th></tr></thead>
+  <tbody>
+  {% for c in accounts %}
+    <tr>
+      <td class="mono">{{ c.email }}</td>
+      <td>{{ c.full_name }}<div class="hint">{{ c.job_title }}</div></td>
+      <td>{{ c.department or '-' }}</td>
+      <td><span class="badge {{ 'warn' if c.status == 'mailbox_pending' else '' }}">{{ c.status_label }}</span></td>
+      <td>{{ c.access|join(', ') or '-' }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5" class="empty">No company accounts recorded yet.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}

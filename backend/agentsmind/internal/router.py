@@ -56,7 +56,7 @@ def status(db: Session = Depends(get_db)) -> dict:
         "queue": {"backend": s.queue_backend, "counts": counts, "dead": counts.get(DEAD, 0),
                   "oldest_queued_seconds": oldest},
         "agents": {
-            "llm_mode": "openai" if s.llm_configured else "sandbox (Simulated)",
+            "llm_mode": f"{s.llm_provider_name} ({s.llm_model})" if s.llm_configured else "sandbox (Simulated)",
             "agents": [{"name": k, "title": a.title, "runs_last_24h": runs.get(k, 0),
                         "failed_last_24h": failed.get(k, 0)} for k, a in AGENTS.items()],
             "mcp_servers": {n: ("configured" if n in configured else "not configured")

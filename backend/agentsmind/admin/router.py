@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from ..auth import service
 from ..auth.deps import client_ip, require_roles
 from ..auth.router import user_out
-from ..auth.schemas import CreateUserIn, MessageOut, UserOut
+from ..auth.schemas import ApproveIn, CreateUserIn, MessageOut, UserOut
 from ..db.models import AuditLog, OutboundEmail, ToolCall, User
 from ..db.session import get_db
 from ..queue.core import STATUSES, get_queue
@@ -20,7 +20,9 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 def list_users(page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100),
                _: User = Depends(require_roles("admin")), db: Session = Depends(get_db)) -> dict:
     total = db.scalar(select(func.count(User.id))) or 0
-    rows = db.scalars(select(User).order_by(User.id).offset((page - 1) * page_size).limit(page_size)).all()
+    pending_first = (User.signup_status == "pending").desc()
+    rows = db.scalars(select(User).order_by(pending_first, User.id).offset((page - 1) * page_size)
+                      .limit(page_size)).all()
     return {"items": [user_out(u).model_dump(mode="json") for u in rows], "total": total,
             "page": page, "page_size": page_size}
 
@@ -31,6 +33,26 @@ def create_user(body: CreateUserIn, request: Request, actor: User = Depends(requ
     u = service.create_user(db, email=body.email, full_name=body.full_name, password=body.password,
                             roles=body.roles, actor=actor, ip=client_ip(request))
     return user_out(u)
+
+
+def _target(db: Session, user_id: int) -> User:
+    target = db.get(User, user_id)
+    if target is None:
+        raise HTTPException(404, detail={"code": "not_found", "message": "User not found."})
+    return target
+
+
+@router.post("/users/{user_id}/approve", response_model=UserOut)
+def approve_signup(user_id: int, body: ApproveIn, request: Request, actor: User = Depends(require_roles("admin")),
+                   db: Session = Depends(get_db)) -> UserOut:
+    return user_out(service.decide_signup(db, _target(db, user_id), actor, approve=True, roles=body.roles,
+                                          ip=client_ip(request)))
+
+
+@router.post("/users/{user_id}/reject", response_model=UserOut)
+def reject_signup(user_id: int, request: Request, actor: User = Depends(require_roles("admin")),
+                  db: Session = Depends(get_db)) -> UserOut:
+    return user_out(service.decide_signup(db, _target(db, user_id), actor, approve=False, ip=client_ip(request)))
 
 
 @router.post("/users/{user_id}/unlock", response_model=MessageOut)
@@ -141,3 +163,34 @@ def audit_log(page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=20
                        "target": f"{a.target_type}:{a.target_id}" if a.target_type else "", "outcome": a.outcome,
                        "ip": a.ip, "detail": a.detail} for a in rows], "total": total, "page": page,
             "page_size": page_size}
+
+
+@router.get("/perf")
+def perf_stats(_: User = Depends(require_roles("admin"))) -> dict:
+    """Latency and token profile since the last start or reset: per LLM model, MCP tool, agent and turn
+    (count, errors, avg/p50/p95/max ms, prompt/completion tokens, cache hits), plus the caches' hit rates."""
+    from .. import perf
+
+    return perf.snapshot()
+
+
+@router.post("/perf/reset", response_model=MessageOut)
+def perf_reset(_: User = Depends(require_roles("admin"))) -> MessageOut:
+    """Clear the profile and empty the MCP and LLM caches."""
+    from .. import perf
+
+    perf.reset()
+    return MessageOut(message="Performance statistics and caches cleared.")
+
+
+@router.get("/perf/turns")
+def perf_turns(limit: int = Query(20, ge=1, le=200), db: Session = Depends(get_db),
+               _: User = Depends(require_roles("admin"))) -> dict:
+    """The most recent assistant turns with their own profile (stored with each reply)."""
+    from ..db.models import Message
+
+    rows = db.scalars(select(Message).where(Message.role == "assistant").order_by(Message.id.desc()).limit(limit))
+    items = [{"message_id": m.id, "conversation_id": m.conversation_id, "created_at": m.created_at,
+              "planner": (m.meta or {}).get("planner"), "steps": [s.get("agent") for s in (m.meta or {}).get("steps", [])],
+              **((m.meta or {}).get("perf") or {})} for m in rows]
+    return {"items": items}

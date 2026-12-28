@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Bot, LoaderCircle, Paperclip, Plus, Send, X } from "../../components/icons";
 import { Badge, Button, ErrorBox, Notice, SimulatedBadge, Textarea, cx } from "../../components/ui/primitives";
+import { RichText } from "../../components/ui/RichText";
 import { api, ApiError, streamEvents, uploadFile } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { fmtDateTime } from "../../lib/format";
@@ -56,8 +57,8 @@ export function AssistantPage({ conversationId }: { conversationId?: number }) {
   const [progress, setProgress] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [convId, setConvId] = useState<number | undefined>(conversationId);
-  const [meta, setMeta] = useState<{ llm: string; planner: string } | null>(null);
-  const endRef = useRef<HTMLDivElement>(null);
+  const [meta, setMeta] = useState<{ llm: string; planner: string; perf?: TurnResult["perf"] } | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<Attachment[]>([]);
@@ -102,7 +103,9 @@ export function AssistantPage({ conversationId }: { conversationId?: number }) {
   }, [history.data]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ block: "end" });
+    // Scroll only the message list: scrollIntoView would also scroll the whole page and push the composer off screen.
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [turns, progress]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
@@ -149,7 +152,7 @@ export function AssistantPage({ conversationId }: { conversationId?: number }) {
     const res = result as TurnResult | null;
     if (res) {
       setTurns((t) => [...t, { id: `a${res.message_id}`, role: "assistant", text: "", cards: res.cards }]);
-      setMeta({ llm: res.llm, planner: res.planner });
+      setMeta({ llm: res.llm, planner: res.planner, perf: res.perf });
       if (!convId) {
         setConvId(res.conversation_id);
         window.history.replaceState(null, "", `/assistant/${res.conversation_id}`);
@@ -173,8 +176,8 @@ export function AssistantPage({ conversationId }: { conversationId?: number }) {
   const suggestions = SUGGESTIONS.filter((s) => !s.roles || has(...s.roles));
 
   return (
-    <div className="grid h-[calc(100vh-8.5rem)] min-h-[32rem] grid-cols-1 gap-4 lg:grid-cols-[16rem_1fr]">
-      <aside className="hidden flex-col rounded-lg border border-border bg-surface lg:flex" aria-label="Conversations">
+    <div className="grid h-[calc(100dvh-7rem)] min-h-[20rem] grid-cols-1 gap-4 lg:grid-cols-[16rem_1fr]" data-testid="assistant-layout">
+      <aside className="hidden min-h-0 flex-col rounded-lg border border-border bg-surface lg:flex" aria-label="Conversations">
         <div className="flex items-center justify-between border-b border-border px-3 py-2">
           <h2 className="text-sm font-semibold">Conversations</h2>
           <Button size="sm" variant="ghost" icon={<Plus aria-hidden className="size-4" />} onClick={() => navigate("/assistant")}>
@@ -205,13 +208,20 @@ export function AssistantPage({ conversationId }: { conversationId?: number }) {
           </h1>
           {meta && (
             <span className="flex items-center gap-2 text-xs text-muted">
+              {meta.perf && (
+                <span title="Last reply: total time, model calls, tokens, tool calls and cache hits" data-testid="turn-perf">
+                  {meta.perf.latency_ms >= 1000 ? `${(meta.perf.latency_ms / 1000).toFixed(1)} s` : `${meta.perf.latency_ms} ms`}
+                  {" · "}{meta.perf.llm_calls} LLM · {meta.perf.total_tokens.toLocaleString()} tokens · {meta.perf.tool_calls} tools
+                  {meta.perf.cache_hits ? ` · ${meta.perf.cache_hits} cached` : ""}
+                </span>
+              )}
               Model: {meta.llm === "sandbox" ? "none" : meta.llm}
               <SimulatedBadge show={meta.llm === "sandbox"} />
             </span>
           )}
         </div>
 
-        <div className="flex-1 overflow-y-auto px-4 py-4" aria-live="polite">
+        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-4" aria-live="polite" data-testid="message-list">
           {history.isError && <ErrorBox error={history.error} />}
           {!turns.length && !history.isLoading && (
             <div className="mx-auto max-w-2xl py-6">
@@ -248,7 +258,7 @@ export function AssistantPage({ conversationId }: { conversationId?: number }) {
                 </li>
               ) : (
                 <li key={t.id} className="flex flex-col gap-3" data-testid="assistant-message">
-                  {t.cards.length ? t.cards.map((c, i) => <CardView key={i} card={c} onOption={(o) => void send(o)} />) : <p className="text-sm">{t.text}</p>}
+                  {t.cards.length ? t.cards.map((c, i) => <CardView key={i} card={c} onOption={(o) => void send(o)} />) : <RichText text={t.text} />}
                 </li>
               ),
             )}
@@ -263,7 +273,6 @@ export function AssistantPage({ conversationId }: { conversationId?: number }) {
               </li>
             )}
           </ol>
-          <div ref={endRef} />
         </div>
 
         {error && (
@@ -284,7 +293,7 @@ export function AssistantPage({ conversationId }: { conversationId?: number }) {
             ))}
           </ul>
         )}
-        <form onSubmit={onSubmit} className="flex items-end gap-2 border-t border-border p-3">
+        <form onSubmit={onSubmit} className="flex shrink-0 items-end gap-2 border-t border-border p-3" data-testid="composer">
           <input
             ref={fileRef}
             type="file"
@@ -314,7 +323,7 @@ export function AssistantPage({ conversationId }: { conversationId?: number }) {
             Send
           </Button>
         </form>
-        <p className="px-4 pb-2 text-xs text-muted">
+        <p className="shrink-0 px-4 pb-2 text-xs text-muted">
           Enter to send, Shift+Enter for a new line. <Badge tone="neutral">Approval first</Badge> for every change.
         </p>
       </section>

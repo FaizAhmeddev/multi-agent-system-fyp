@@ -77,6 +77,7 @@ def create_app(config: dict[str, str] | None = None) -> FastAPI:
         Base.metadata.create_all(engine)
         with SessionLocal() as db:
             bootstrap_staff(db, StaffUser, cfg["admin_email"], cfg["admin_password"], "IT administrator")
+            svc.seed_inventory(db)
         yield
         engine.dispose()
 
@@ -208,6 +209,35 @@ def create_app(config: dict[str, str] | None = None) -> FastAPI:
                     x_actor: str | None = Header(default=None)) -> dict:
         return svc.ticket_out(svc.add_comment(db, number, body, actor=api_actor(x_actor)))
 
+    @api.get("/assets")
+    def api_assets(status: str = Query("", pattern="^(|in_stock|assigned|repair|retired)$"),
+                   kind: str = Query("", max_length=20), assigned_to_email: str = Query("", max_length=254),
+                   db: Session = Depends(get_db)) -> dict:
+        rows = svc.list_assets(db, status=status, kind=kind, assigned_to_email=assigned_to_email)
+        return {"items": [svc.asset_out(a) for a in rows], "in_stock": sum(1 for a in rows if a.status == "in_stock")}
+
+    @api.post("/assets/assign-laptop", status_code=201)
+    def api_assign_laptop(body: svc.AssignLaptopIn, response: Response, db: Session = Depends(get_db),
+                          idempotency_key: str | None = Header(default=None, max_length=100),
+                          x_actor: str | None = Header(default=None)) -> dict:
+        a, created = svc.assign_laptop(db, body, actor=api_actor(x_actor), idempotency_key=idempotency_key)
+        if not created:
+            response.status_code = 200
+        return {"assigned": created, "asset": svc.asset_out(a)}
+
+    @api.get("/accounts")
+    def api_accounts(q: str = Query("", max_length=100), db: Session = Depends(get_db)) -> dict:
+        return {"items": [svc.account_out(c) for c in svc.list_accounts(db, q=q)]}
+
+    @api.post("/accounts", status_code=201)
+    def api_create_account(body: svc.AccountIn, response: Response, db: Session = Depends(get_db),
+                           idempotency_key: str | None = Header(default=None, max_length=100),
+                           x_actor: str | None = Header(default=None)) -> dict:
+        c, created = svc.create_account(db, body, actor=api_actor(x_actor), idempotency_key=idempotency_key)
+        if not created:
+            response.status_code = 200
+        return {"created": created, "account": svc.account_out(c)}
+
     app.include_router(api)
 
     # ── public complaint form ───────────────────────────────────────────────
@@ -322,6 +352,15 @@ def create_app(config: dict[str, str] | None = None) -> FastAPI:
             "user": user, "rows": [(r, svc.ticket_out(r)) for r in rows], "f": f, "qs": urlencode(f),
             "qs_nosort": urlencode({k: v for k, v in f.items() if k not in ("sort", "order")}),
             "meta": page_meta(total, page, 25), "nav": "tickets"})
+
+    @app.get("/staff/inventory", include_in_schema=False)
+    def staff_inventory(request: Request, user: StaffUser = Depends(staff), db: Session = Depends(get_db)
+                        ) -> HTMLResponse:
+        assets = svc.list_assets(db)
+        return render(request, "staff_inventory.html", {
+            "user": user, "assets": [svc.asset_out(a) for a in assets],
+            "in_stock": sum(1 for a in assets if a.status == "in_stock"),
+            "accounts": [svc.account_out(c) for c in svc.list_accounts(db)], "nav": "inventory"})
 
     @app.get("/staff/tickets/{number}", include_in_schema=False)
     def staff_ticket(request: Request, number: str, user: StaffUser = Depends(staff),

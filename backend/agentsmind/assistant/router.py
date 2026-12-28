@@ -40,7 +40,7 @@ async def upload_attachment(file: UploadFile = File(...), user: User = Depends(g
         raise HTTPException(422, detail={"code": "bad_attachment", "message": str(exc)}) from None
     audit(db, "assistant.attachment", actor_user_id=user.id, actor_email=user.email, target_type="attachment",
           target_id=meta["id"], detail={"name": meta["name"], "size": meta["size"]})
-    return meta
+    return {k: v for k, v in meta.items() if k != "path"}  # never show the server's folder layout
 
 
 @router.get("/assistant/attachments/{aid}")

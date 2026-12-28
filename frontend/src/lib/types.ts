@@ -20,6 +20,7 @@ export interface ApprovalInfo {
   summary: string;
   details: Detail[];
   confirm_text: string;
+  approver?: string; // "admin": sent to an administrator; the requester cannot approve it
 }
 
 export type CardKind = "text" | "clarify" | "approval" | "result" | "error" | "denied" | "fallback";
@@ -47,6 +48,13 @@ export interface TurnResult {
   pending: boolean;
   simulated: boolean;
   llm: string;
+  perf?: TurnPerf;
+}
+
+/* Profile of one assistant reply (see docs/PERFORMANCE.md). */
+export interface TurnPerf {
+  latency_ms: number; llm_calls: number; llm_ms: number; prompt_tokens: number; completion_tokens: number;
+  total_tokens: number; tool_calls: number; tool_ms: number; cache_hits: number; trimmed_chars: number;
 }
 
 export interface Approval {
@@ -58,6 +66,9 @@ export interface Approval {
   arguments: Record<string, unknown>;
   status: "pending" | "approved" | "rejected" | "executed" | "failed";
   result: Record<string, unknown>;
+  approver_role?: string;
+  requested_by?: string;
+  can_decide?: boolean;
   created_at: string;
   decided_at: string | null;
 }
@@ -369,6 +380,7 @@ export interface HROverview {
 
 export interface Connections {
   openai: boolean;
+  provider?: string;
   model: string | null;
   workspace: {
     mail?: string;

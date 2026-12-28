@@ -10,7 +10,8 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..agents.gateway import call_tool
+from .. import perf
+from ..agents.gateway import call_tool, call_tools_parallel
 from ..agents.llm import get_llm
 from ..audit import audit
 from ..db.base import utcnow
@@ -48,33 +49,48 @@ class DBCtx:
             if a is not None and a.agent_run_id is None:
                 a.agent_run_id = self.run.id
                 self.db.commit()
-        return ToolResult(status=o.status, data=o.result, error=o.error, code=o.code, approval_id=o.approval_id)
+        return ToolResult(status=o.status, data=o.result, error=o.error, code=o.code, approval_id=o.approval_id,
+                          approver=o.approver)
 
     def read(self, agent: str, tool: str, args: dict[str, Any]) -> ToolResult:
         return self._call(agent, tool, args)
+
+    def read_many(self, agent: str, calls: list[tuple[str, dict[str, Any]]]) -> list[ToolResult]:
+        """Independent reads in parallel (network on worker threads, database work on this one)."""
+        outs = call_tools_parallel(self.db, agent=agent, calls=calls, user=self.model_user, ip=self.ip)
+        return [ToolResult(status=o.status, data=o.result, error=o.error, code=o.code, approval_id=o.approval_id)
+                for o in outs]
 
     def save_pdf(self, title: str, body: str) -> dict[str, Any]:
         from .attachments import save_pdf
 
         return save_pdf(self.user.id, title, body)
 
-    def find_contact(self, name: str) -> str | None:
-        """An email address for a first or full name, when exactly one person matches: AgentsMind users, HR
-        employee records and screened candidates."""
+    def find_contacts(self, name: str) -> list[dict[str, str]]:
+        """Everyone in AgentsMind's records whose first or full name matches: users, HR employee records and
+        screened candidates. One entry per address: {"name", "email", "source"}."""
         from sqlalchemy import func, or_
 
         from ..db.hr_models import Employee
 
         n = name.strip().lower()
         if len(n) < 3:
-            return None
-        found: set[str] = set()
-        for model, col in ((User, User.full_name), (Employee, Employee.full_name), (Candidate, Candidate.full_name)):
+            return []
+        found: dict[str, dict[str, str]] = {}
+        for model, col, source in ((User, User.full_name, "an AgentsMind user"),
+                                   (Employee, Employee.full_name, "HR employee records"),
+                                   (Candidate, Candidate.full_name, "screened candidates")):
             rows = self.db.scalars(select(model).where(or_(func.lower(col) == n, func.lower(col).like(f"{n} %"))))
             for r in rows:
-                if getattr(r, "email", ""):
-                    found.add(r.email.lower())
-        return found.pop() if len(found) == 1 else None
+                email = (getattr(r, "email", "") or "").strip().lower()
+                if email and email not in found:
+                    found[email] = {"name": r.full_name, "email": email, "source": source}
+        return list(found.values())
+
+    def find_contact(self, name: str) -> str | None:
+        """The address when exactly one person in AgentsMind's records matches the name."""
+        found = self.find_contacts(name)
+        return found[0]["email"] if len(found) == 1 else None
 
     def propose(self, agent: str, tool: str, args: dict[str, Any], summary: str) -> ToolResult:
         return self._call(agent, tool, args, summary)
@@ -94,14 +110,15 @@ class DBCtx:
             except Exception:  # noqa: BLE001 - a closed stream must not break the turn
                 log.debug("event sink failed", exc_info=True)
 
-    def finish_runs(self, cards: list[Card]) -> None:
+    def finish_runs(self, cards: list[Card], profile: dict[str, Any] | None = None) -> None:
         for run in self.runs:
             mine = [c for c in cards if c.agent == run.agent]
             run.status = "failed" if any(c.kind == "error" for c in mine) else "done"
             run.finished_at = utcnow()
             run.output_text = "\n\n".join(c.body for c in mine if c.body)[:20000]
             run.error = next((c.body for c in mine if c.kind == "error"), "")
-            run.meta = {"cards": [c.kind for c in mine], "simulated": any(c.simulated for c in mine)}
+            run.meta = {"cards": [c.kind for c in mine], "simulated": any(c.simulated for c in mine),
+                        **({"turn_perf": profile} if profile else {})}
         self.db.commit()
 
     def note_denied(self, agent: str, text: str) -> None:
@@ -155,7 +172,9 @@ class DBCtx:
 def _summary_text(cards: list[Card]) -> str:
     parts = []
     for c in cards:
-        if c.kind == "approval":
+        if c.kind == "approval" and c.approval is not None and c.approval.approver:
+            parts.append(f"Sent to the administrator for approval: {c.title}")
+        elif c.kind == "approval":
             parts.append(f"Needs your approval: {c.title}")
         elif c.body:
             parts.append(c.body if c.kind != "clarify" else f"Question: {c.body}")
@@ -193,16 +212,19 @@ def handle_message(db: Session, user: User, text: str, *, conversation_id: int |
     db.commit()
     ctx = DBCtx(db, user, conversation_id=conv.id, ip=ip, on_event=on_event)
     ctx.attachments = files
-    result = run_turn(ctx, text, pending=pending)
-    ctx.finish_runs(result.cards)
+    with perf.turn() as prof:
+        result = run_turn(ctx, text, pending=pending)
+    profile = prof.summary()
+    ctx.finish_runs(result.cards, profile)
     cards = [c.to_dict() for c in result.cards]
     msg = Message(conversation_id=conv.id, role="assistant", content=_summary_text(result.cards),
                   meta={"cards": cards, "pending": result.pending, "planner": result.planner,
                         "steps": [{"agent": s.agent, "text": s.text} for s in result.steps],
-                        "runs": [r.id for r in ctx.runs]})
+                        "runs": [r.id for r in ctx.runs], "perf": profile})
     db.add(msg)
     conv.updated_at = utcnow()
     db.commit()
     return {"conversation_id": conv.id, "message_id": msg.id, "cards": cards, "planner": result.planner,
             "steps": msg.meta["steps"], "pending": result.pending is not None,
-            "simulated": any(c["simulated"] for c in cards), "llm": "sandbox" if ctx.llm.simulated else ctx.llm.model}
+            "simulated": any(c["simulated"] for c in cards), "llm": "sandbox" if ctx.llm.simulated else ctx.llm.model,
+            "perf": profile}

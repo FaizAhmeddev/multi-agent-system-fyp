@@ -1,9 +1,10 @@
 """HR settings with defaults: company profile, leave policy, payroll rules and checklist templates.
 
 Everything here is editable in HR > Settings and stored in the hr_settings table. The
-defaults follow common practice in Karachi (Sindh, Pakistan). Statutory amounts that change
-every year (income tax slabs, EOBI and SESSI rates) are NOT computed by AgentsMind: the
-rates below default to 0 and HR sets them, so no figure is invented.
+defaults follow common practice in Karachi (Sindh, Pakistan). Income tax uses the FBR salaried
+slabs for the tax year named in `tax_year` (with the law they come from); HR must update them
+when a new Finance Act changes them. Other statutory amounts that change every year (EOBI and
+SESSI) default to 0 and HR sets them, so no figure is invented.
 """
 from __future__ import annotations
 
@@ -61,7 +62,26 @@ DEFAULTS: dict[str, Any] = {
         "days_basis": "calendar",  # calendar | 30 | working: per-day rate for deductions
         "deduct_absent_without_leave": True,
         "eobi_employee_amount": 0,  # fixed monthly amount set by HR (rates change yearly)
-        "tax_withholding_percent": 0,  # set by HR from the current FBR slabs; 0 = not computed
+        # Income tax: "fbr_slabs" (default), "percent" (flat tax_withholding_percent) or "none".
+        # A flat percent saved by HR before slabs existed keeps working: percent > 0 wins when tax_mode is not set.
+        "tax_mode": "",
+        "tax_withholding_percent": 0,
+        "tax_year": "Tax year 2027 (1 July 2026 to 30 June 2027), Finance Act 2026, salaried individuals",
+        # [annual income up to (null = no limit), fixed tax, rate % on the part above `over`, over]
+        "tax_slabs": [
+            [600000, 0, 0, 0],
+            [1200000, 0, 1, 600000],
+            [2200000, 6000, 11, 1200000],
+            [3200000, 116000, 20, 2200000],
+            [4100000, 316000, 25, 3200000],
+            [5600000, 541000, 29, 4100000],
+            [7000000, 976000, 32, 5600000],
+            [None, 1424000, 35, 7000000],
+        ],
+        # How a gross monthly salary from an offer is shown as basic + allowances (common Pakistani split:
+        # house rent 45% and utilities 10% of basic). All parts are treated as taxable salary.
+        "house_rent_pct_of_basic": 45,
+        "utilities_pct_of_basic": 10,
         "probation_months": 3,
         "notice_days": 30,
     },
@@ -97,6 +117,47 @@ DEFAULTS: dict[str, Any] = {
          "minutes": 60},
         {"key": "week1_checkin", "title": "Week 1 check-in with HR", "day": 4, "time": "16:00", "minutes": 30},
     ],
+    "documents": {
+        # what every employee's file must hold (missing documents check, document vault)
+        "required": [
+            {"type": "cnic", "title": "CNIC copy"},
+            {"type": "degree", "title": "Degree / educational certificates"},
+            {"type": "experience", "title": "Experience letters"},
+            {"type": "photo", "title": "Passport-size photograph"},
+            {"type": "bank", "title": "Bank account details"},
+            {"type": "contract", "title": "Signed employment contract"},
+        ],
+        # where auto-filing puts each kind of document in Drive ({name} = the person)
+        "folders": {
+            "invoice": "Finance/Invoices",
+            "receipt": "Finance/Receipts",
+            "cv": "HR/CVs",
+            "contract": "HR/Employee Documents/{name}",
+            "offer_letter": "HR/Employee Documents/{name}",
+            "cnic": "HR/Employee Documents/{name}",
+            "degree": "HR/Employee Documents/{name}",
+            "experience": "HR/Employee Documents/{name}",
+            "photo": "HR/Employee Documents/{name}",
+            "bank": "HR/Employee Documents/{name}",
+            "policy": "Policies",
+            "other": "Unsorted",
+        },
+        "policy_ack_days": 7,  # acknowledge within this many days; reminders after that
+    },
+    "finance": {
+        "company_ntn": "",  # National Tax Number, printed on tax invoices and salary certificates
+        "company_strn": "",  # Sales Tax Registration Number
+        "sales_tax_percent": 18,  # Sindh/Federal standard rate on most taxable supplies
+        "invoice_prefix": "INV",
+        "payment_terms_days": 30,
+        # purchase requests: Finance approves; above this amount an admin must approve as well
+        "admin_approval_above": 250000,
+        # yearly purchase budgets by department (PKR, fiscal year July-June); 0 or missing = no budget set
+        "budgets": {"IT": 1500000, "HR": 400000, "Finance": 300000, "Engineering": 1000000, "Operations": 600000,
+                    "Sales": 500000, "Marketing": 800000, "Administration": 400000},
+        "advance_max_months": 12,
+        "advance_max_multiple_of_salary": 2,  # an advance or loan may be at most this many months' gross salary
+    },
     "compliance": [
         {"key": "contract_signed", "title": "Employment contract signed", "due": 0},
         {"key": "cnic_copy", "title": "CNIC copy on file (verified with the original)", "due": 0},

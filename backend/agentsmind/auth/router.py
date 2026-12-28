@@ -16,6 +16,7 @@ from .schemas import (
     MessageOut,
     RefreshIn,
     ResetIn,
+    SignupIn,
     TokenOut,
     UserOut,
 )
@@ -26,7 +27,8 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 def user_out(u: User) -> UserOut:
     locked = bool(u.locked_until and u.locked_until > datetime.now(UTC))
     return UserOut(id=u.id, email=u.email, full_name=u.full_name, roles=u.role_names,
-                   is_active=u.is_active, timezone=u.timezone, last_login_at=u.last_login_at, locked=locked)
+                   is_active=u.is_active, timezone=u.timezone, last_login_at=u.last_login_at, locked=locked,
+                   signup_status=u.signup_status or "", signup_note=u.signup_note or "")
 
 
 def _tokens(pair: service.TokenPair) -> TokenOut:
@@ -39,6 +41,14 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)) -> Tok
     pair = service.login(db, body.email, body.password, ip=client_ip(request),
                          user_agent=request.headers.get("user-agent", ""))
     return _tokens(pair)
+
+
+@router.post("/signup", response_model=MessageOut, status_code=status.HTTP_202_ACCEPTED)
+def signup(body: SignupIn, request: Request, db: Session = Depends(get_db)) -> MessageOut:
+    service.signup(db, email=body.email, full_name=body.full_name, password=body.password,
+                   department=body.department, reason=body.reason, ip=client_ip(request))
+    return MessageOut(message="Thank you. Your request has been sent to an administrator. You can sign in once it is "
+                              "approved; you will get an email.")
 
 
 @router.post("/refresh", response_model=TokenOut)

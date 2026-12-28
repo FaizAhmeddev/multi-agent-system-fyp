@@ -39,3 +39,65 @@ test("no department matches: a fallback card with examples", async ({ page }) =>
   await ask(page, "What is the weather like on Mars?");
   await expect(page.getByTestId("card-fallback").last()).toBeVisible();
 });
+
+test("long conversation on a short window: the message box stays on screen, only the messages scroll", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await signIn(page, "employee");
+  for (const q of ["What can you help me with?", "What is the leave policy?", "How do I set up the VPN?", "What can you help me with?"]) {
+    await ask(page, q);
+    await expect(page.getByTestId("assistant-message")).not.toHaveCount(0);
+  }
+  await expect(page.getByTestId("progress")).toHaveCount(0, { timeout: 30_000 });
+  const list = page.getByTestId("message-list");
+  // The messages overflow and scroll inside their own panel, kept at the newest message...
+  expect(await list.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  expect(await list.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(4);
+  // ...while the page itself does not scroll and the composer is fully inside the window.
+  expect(await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight)).toBeLessThanOrEqual(1);
+  await expect(page.getByTestId("composer")).toBeInViewport({ ratio: 1 });
+  await expect(page.getByLabel("Message")).toBeInViewport({ ratio: 1 });
+});
+
+test("answers written in Markdown show as formatted text, never as raw ** marks or HTML", async ({ page }) => {
+  const body = [
+    "- **Current Role**: Full Stack Developer at Devocra since July 2025.",
+    "- **Location**: Not explicitly stated in the CV.",
+    "",
+    "| Item | Amount (PKR) |",
+    "|---|---:|",
+    "| Rent | 450,000 |",
+    "| Salaries | 1,200,000 |",
+    "",
+    "Contact <img src=x onerror=\"window.__xss=1\"> or [this](javascript:window.__xss=1).",
+  ].join("\n");
+  const card = { kind: "text", agent: "hr", title: "CV summary", body, data: {}, simulated: false, untrusted: false,
+                 warnings: [], options: [], links: [], approval: null };
+  await page.route(/\/api\/assistant\/conversations\/987654$/, (route) =>
+    route.fulfill({ json: { id: 987654, title: "CV summary", messages: [
+      { id: 1, role: "user", content: "Summarise the CV", cards: [] },
+      { id: 2, role: "assistant", content: body, cards: [card] },
+    ] } }));
+  await signIn(page, "hr");
+  await page.goto("/assistant/987654");
+  const text = page.getByTestId("rich-text");
+  await expect(text.locator("li")).toHaveCount(2);
+  await expect(text.locator("li strong").first()).toHaveText("Current Role");
+  await expect(text).not.toContainText("**");
+  await expect(text.locator("table tbody tr")).toHaveCount(2);
+  await expect(text.locator("table th").nth(1)).toHaveText("Amount (PKR)");
+  await expect(text).not.toContainText("---");
+  // Text from a CV or email cannot inject HTML, and only http(s)/mailto links become links.
+  await expect(text.locator("img")).toHaveCount(0);
+  await expect(text.locator("a")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { __xss?: number }).__xss)).toBeUndefined();
+});
+
+test("email to a name: the approval card shows the address found and where it came from", async ({ page }) => {
+  await signIn(page, "hr");
+  await ask(page, "Send an email to Hina saying the VPN fix is done");
+  const card = page.getByTestId("approval-card").last();
+  await expect(card).toContainText("Recipient found", { timeout: 30_000 });
+  await expect(card).toContainText("hina.malik@example.com");
+  await expect(card).toContainText("found in your mailbox");
+  await expect(card.getByRole("button", { name: "Approve" })).toBeVisible();  // nothing is sent without approval
+});

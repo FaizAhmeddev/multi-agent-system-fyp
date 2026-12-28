@@ -139,7 +139,8 @@ email it to Huzaifa". Files stay on this computer (`data\chat_uploads`) and only
 
 ## Connect real services
 
-- **OpenAI:** put `OPENAI_API_KEY` in `.env` and start again.
+- **Language model:** put `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`, for example
+  `openai/gpt-4o-mini`) or `OPENAI_API_KEY` in `.env` and start again.
 - **Gmail:** Google Account > Security > 2-Step Verification > App passwords; put the address and the 16-letter
   app password in `GMAIL_EMAIL` and `GMAIL_APP_PASSWORD`.
 - **Google Calendar, Drive and Sheets:** set `GOOGLE_OAUTH_CLIENT_FILE` to your OAuth client JSON (Desktop app),

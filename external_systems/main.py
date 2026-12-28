@@ -70,7 +70,7 @@ def main() -> int:
         for name, _app, port, title in PORTALS:
             if name not in up:
                 try:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/health", timeout=1.5)  # noqa: S310
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/health", timeout=1.5)  # noqa: S310  # nosec B310 - fixed http://127.0.0.1 URL
                     up.add(name)
                     L.say(f"  {title:15} http://127.0.0.1:{port}")
                 except Exception:  # noqa: BLE001,S112 - not up yet

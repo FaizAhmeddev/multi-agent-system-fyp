@@ -93,8 +93,18 @@ def _sheets(source: str):
 
 
 def _guard(fn, *a, **kw):
+    global _mail, _drive
+    from mcp_servers.google_common import on_refresh_error, refresh_error_types
+
     try:
         return fn(*a, **kw)
+    except refresh_error_types() as exc:  # the Google sign-in expired or was revoked while running
+        hint = on_refresh_error(exc)
+        if _drive is not None and _drive.mode == "google":
+            _drive = None
+        if _mail is not None and _mail.mode == "google":
+            _mail = None
+        raise ToolError(hint) from exc
     except (b.WorkspaceError, sh.SheetError, x.ExtraError) as exc:
         raise ToolError(str(exc)) from exc
     except (PermissionError, FileNotFoundError, ValueError) as exc:
@@ -188,7 +198,7 @@ def gmail_send_email(
     cc: Annotated[list[EmailStr], Field(max_length=20)] = [],  # noqa: B006 - pydantic copies defaults
     thread_id: Annotated[str | None, Field(max_length=200)] = None,
     in_reply_to: Annotated[str | None, Field(max_length=500, description="Message-ID header of the email answered")] = None,
-    attachments: Annotated[list[str], Field(max_length=5, description="Files from AgentsMind's HR documents or "
+    attachments: Annotated[list[str], Field(max_length=8, description="Files from AgentsMind's HR documents or "
                                                                        "reports folders")] = [],  # noqa: B006
 ) -> SendResult:
     """Send a plain-text email (optionally with attachments). Only called after the user approved it."""
@@ -438,6 +448,36 @@ def drive_upload_file(path: Annotated[str, Field(min_length=3, max_length=500)],
     return Uploaded(**out)
 
 
+class SavedFile(BaseModel):
+    id: str
+    name: str
+    path: str
+    web_link: str | None = None
+    simulated: bool
+    already_saved: bool = False
+
+
+@server.tool(annotations=SEND)
+def drive_save_file(path: Annotated[str, Field(min_length=3, max_length=500)],
+                    folder: Annotated[str, Field(min_length=1, max_length=300,
+                                                 description="Folder path, for example Finance/Invoices")],
+                    name: Annotated[str, Field(min_length=1, max_length=200)],
+                    idempotency_key: Annotated[str, Field(min_length=8, max_length=100)]) -> SavedFile:
+    """File a document (one attached in the chat, or one AgentsMind made) into a Drive folder, creating the
+    folders when missing. Only called after approval. In demo mode the file goes to the sandbox Drive."""
+    prior = _replay(idempotency_key)
+    if prior:
+        return SavedFile(**{**{k: v for k, v in prior.extra.items() if k in SavedFile.model_fields},
+                            "already_saved": True})
+    if drive().mode == "sandbox":
+        out = {**_guard(lambda: b.sandbox_save(x.safe_attachment(path), folder, name)), "simulated": True}
+    else:
+        creds = _google_creds(x.SCOPES_DRIVE_FILE, "Filing in Drive")
+        out = {**_guard(x.drive_save, creds, path, folder, name), "simulated": False}
+    _remember(idempotency_key, out)
+    return SavedFile(**out)
+
+
 class WhatsAppResult(BaseModel):
     sid: str
     to: str
@@ -477,7 +517,7 @@ def connections_status() -> Connections:
     from mcp_servers.google_common import status
 
     try:
-        g = status()
+        g = status(check=True)  # refreshes only when the access token expired (about once an hour)
     except Exception as exc:  # noqa: BLE001 - never fail the status call
         g = {"error": type(exc).__name__}
     m = mail()
