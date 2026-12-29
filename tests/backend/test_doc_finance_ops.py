@@ -365,3 +365,36 @@ def test_documents_page_lists_and_remind_button(client, hr, fin, tmp_path):
     assert sorted(r["reminded"]) == ["Omar Farooq", "Sara Khan"]
     after = client.get("/api/documents/policy-campaigns", headers=hr["h"]).json()["items"][0]
     assert {x["reminders"] for x in after["rows"]} == {1}
+
+
+def test_no_dont_email_show_me_here_first_redoes_the_card_without_email(client, hr, fin, tmp_path):
+    """The screenshot: after the certificates card, 'No dont email show me here first' became an IT ticket."""
+    employee(client, hr["h"], "Sara Khan", "sara@company.pk", salary=150000, joining="2026-01-10")
+    first = say(client, fin["h"], "Make salary certificates for all employees for tax year 2027")
+    old = card(first, "approval")
+    assert old["data"]["arguments"]["email"] is True
+    cid = first["conversation_id"]
+
+    def say_here(text):
+        r = client.post("/api/assistant/messages", headers=fin["h"], json={"text": text, "conversation_id": cid})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    out = say_here("No dont email show me here first")
+    assert out["planner"] == "revise" and not any(c["agent"] == "it" for c in out["cards"])
+    assert out["cards"][0]["title"] == "Not emailing"
+    new = card(out, "approval")
+    assert new["data"]["tool"] == "finance_certificates_issue" and new["data"]["arguments"]["email"] is False
+    old_now = client.get("/api/approvals", headers=fin["h"]).json()
+    items = old_now["items"] if isinstance(old_now, dict) else old_now
+    assert next(a for a in items if a["id"] == old["approval"]["id"])["status"] == "rejected"
+    r = outcome(approve(client, fin["h"], new))
+    assert r["emailed"] == 0 and not [m for m in outbox(tmp_path) if "certificate" in m["subject"]]
+    later = say_here("okay now email them")
+    again = card(later, "approval")
+    assert again["data"]["arguments"]["email"] is True
+
+
+def test_short_dont_email_with_nothing_to_change_stops(client, fin):
+    out = say(client, fin["h"], "No dont email show me here first")
+    assert [c["title"] for c in out["cards"]] == ["Stopped"]

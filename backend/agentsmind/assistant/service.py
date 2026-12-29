@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -22,6 +23,63 @@ from .cards import Card
 from .orchestrator import run_turn
 
 log = logging.getLogger("agentsmind.assistant")
+
+# "No, don't email, show me here first" said after an approval card that would email people.
+NO_SEND = re.compile(r"\b(?:don'?t|dont|do not|no|not|without|never)\s+(?:e-?mail|send|mail)(?:ing|ed)?\b", re.I)
+# "Okay now email them" after that: go back to the original request, which emails.
+EMAIL_NOW = re.compile(r"^\W*(?:(?:ok(?:ay)?|good|great|fine|yes|looks good|perfect|now|then|alright)[\s,.!]*)*"
+                       r"(?:please\s+)?(?:e-?mail|send|mail)\s+(?:them|it|these|those|the certificates|the pdfs?)"
+                       r"(?:\s+(?:now|out|too|as well))?(?:[\s,.!]*(?:please|thanks?|now))*\W*$", re.I)
+KEEP_HERE = ("Okay, nothing will be emailed. I cancelled the earlier card and made a new one that only creates "
+             "the files. Approve it, then open each PDF from the links here. When you are happy, say \"now email "
+             "them\".")
+
+
+def _cancel_card(db: Session, user: User, a: Approval) -> None:
+    a.status, a.decided_by_user_id, a.decided_at = "rejected", user.id, utcnow()
+    a.result = {"reason": "Replaced: the user asked not to email yet."}
+    db.commit()
+    audit(db, "approval.rejected", actor_user_id=user.id, actor_email=user.email, target_type="approval",
+          target_id=a.id, detail={"tool": a.tool, "reason": "replaced, do not email"})
+
+
+def revise_request(db: Session, user: User, conv: Conversation, last: Message | None,
+                   text: str) -> tuple[str, Any] | None:
+    """A follow-up that changes the previous request instead of starting a new one.
+
+    Returns ("rerun", (request text, note, original)) or ("card", Card) or None.
+    """
+    if last is None or len(text) > 120:
+        return None
+    meta = last.meta or {}
+    if EMAIL_NOW.search(text) and meta.get("revise_of"):
+        return "rerun", (meta["revise_of"], "", None)
+    if not NO_SEND.search(text):
+        return None
+    ids = [c["approval"]["id"] for c in meta.get("cards", []) if c.get("approval")]
+    pending = [a for a in (db.get(Approval, i) for i in ids)
+               if a is not None and a.status == "pending" and a.requested_by_user_id == user.id]
+    with_email = [a for a in pending if (a.arguments or {}).get("email") is True]
+    drafts = [a for a in pending if a.tool == "gmail_send_email"]
+    if with_email:
+        prev = db.scalar(select(Message).where(Message.conversation_id == conv.id, Message.role == "user",
+                                               Message.id < last.id).order_by(Message.id.desc()).limit(1))
+        if prev is None:
+            return None
+        for a in with_email:
+            _cancel_card(db, user, a)
+        return "rerun", (prev.content + "\n\nDo not email anyone; only make them so I can see them here first.",
+                         KEEP_HERE, prev.content)
+    if drafts:
+        a = drafts[0]
+        _cancel_card(db, user, a)
+        args = a.arguments or {}
+        to = ", ".join(args.get("to") or [])
+        body = (f"Okay, I did not send it. Here is the draft{' to ' + to if to else ''}:\n\n"
+                f"Subject: {args.get('subject', '')}\n\n{args.get('body', '')}\n\n"
+                "Ask me to change anything, or say \"send it\" with the change you want.")
+        return "card", Card(kind="text", agent="email", title="Draft kept here, not sent", body=body)
+    return None
 
 
 class DBCtx:
@@ -212,13 +270,26 @@ def handle_message(db: Session, user: User, text: str, *, conversation_id: int |
     db.commit()
     ctx = DBCtx(db, user, conversation_id=conv.id, ip=ip, on_event=on_event)
     ctx.attachments = files
+    revised = revise_request(db, user, conv, last, text)
+    original = None
     with perf.turn() as prof:
-        result = run_turn(ctx, text, pending=pending)
+        if revised and revised[0] == "card":
+            from .orchestrator import TurnResult
+
+            result = TurnResult(cards=[revised[1]], steps=[], planner="revise")
+        elif revised:
+            request, note, original = revised[1]
+            result = run_turn(ctx, request, pending=None)
+            result.planner = "revise"
+            if note:
+                result.cards.insert(0, Card(kind="text", agent="orchestrator", title="Not emailing", body=note))
+        else:
+            result = run_turn(ctx, text, pending=pending)
     profile = prof.summary()
     ctx.finish_runs(result.cards, profile)
     cards = [c.to_dict() for c in result.cards]
     msg = Message(conversation_id=conv.id, role="assistant", content=_summary_text(result.cards),
-                  meta={"cards": cards, "pending": result.pending, "planner": result.planner,
+                  meta={"cards": cards, "pending": result.pending, "planner": result.planner, "revise_of": original,
                         "steps": [{"agent": s.agent, "text": s.text} for s in result.steps],
                         "runs": [r.id for r in ctx.runs], "perf": profile})
     db.add(msg)

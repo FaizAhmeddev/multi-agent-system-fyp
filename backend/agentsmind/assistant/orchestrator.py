@@ -275,6 +275,11 @@ CANCEL = re.compile(
     r"(?:[\s,.!]*(?:please|thanks?|thank you|for now|now|then))*\W*$", re.I)
 
 
+# "No dont email show me here first" with nothing to change: never a new request (it once became an IT ticket).
+NOT_NOW = re.compile(r"\b(?:don'?t|dont|do not|no|not|without|never)\s+(?:e-?mail|send|mail|book|create|raise|"
+                     r"submit|schedule)(?:ing)?\b", re.I)
+
+
 def _cancelled(ctx: Ctx) -> Card:
     waiting = 0
     db = getattr(ctx, "db", None)
@@ -295,7 +300,7 @@ def _cancelled(ctx: Ctx) -> Card:
 def run_turn(ctx: Ctx, text: str, pending: dict[str, Any] | None = None) -> TurnResult:
     text = text.strip()
     planner = "rules"
-    if len(text) <= 80 and CANCEL.search(text):
+    if len(text) <= 80 and (CANCEL.search(text) or (NOT_NOW.search(text) and _best(text)[1] < 3)):
         ctx.emit({"type": "plan", "steps": []})
         return TurnResult(cards=[_cancelled(ctx)], steps=[], planner="cancel")
     answer_slots: dict[str, Any] | None = None
