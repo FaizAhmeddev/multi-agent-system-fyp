@@ -25,7 +25,7 @@ def _executors(tmp_path, monkeypatch):
 @pytest.fixture
 def users(make_user, client):
     out = {}
-    for name, roles in (("hr", ["hr"]), ("fin", ["finance", "hr"]), ("emp", ["employee"])):
+    for name, roles in (("hr", ["hr"]), ("fin", ["finance", "hr"]), ("emp", ["employee"]), ("docs", ["documents"])):
         u = make_user(f"{name}.a@example.com", roles)
         out[name] = {"id": u["id"], "h": auth_header(login(client, email=u["email"], password=PW).json()["access_token"])}
     return out
@@ -110,7 +110,7 @@ def test_hr_screening_fills_candidates_board(client, users, db):
     assert out["cards"][0]["kind"] == "result"
     board = client.get("/api/hr/candidates", headers=h).json()["items"]
     names = {c["name"]: c for c in board}
-    assert set(names) == {"Sara Khan", "Bilal Ahmed", "Alex Example"}
+    assert set(names) == {"Sara Khan", "Bilal Ahmed", "Alex Example", "Usman Tariq"}
     assert names["Alex Example"]["needs_human_review"] and names["Sara Khan"]["stage"] == "screened"
     detail = client.get(f"/api/hr/candidates/{names['Alex Example']['id']}", headers=h).json()
     assert detail["details"]["flags"] and detail["simulated"]
@@ -118,7 +118,7 @@ def test_hr_screening_fills_candidates_board(client, users, db):
     assert r.status_code == 200 and r.json()["stage"] == "shortlisted"
     say(client, h, "Screen the CVs for the Python Developer role")  # re-screening keeps people's decisions
     again = {c["name"]: c for c in client.get("/api/hr/candidates", headers=h).json()["items"]}
-    assert len(again) == 3 and again["Sara Khan"]["stage"] == "shortlisted"
+    assert len(again) == 4 and again["Sara Khan"]["stage"] == "shortlisted"
     assert client.get("/api/hr/candidates", headers=users["emp"]["h"]).status_code == 403
 
 
@@ -169,6 +169,16 @@ def test_llm_failure_is_an_error_card_not_a_crash(client, users, monkeypatch):
             raise L.LLMError("OpenAI rejected the API key. Check OPENAI_API_KEY in .env.")
 
     monkeypatch.setattr("agentsmind.assistant.service.get_llm", lambda: Failing())
-    out = say(client, users["hr"]["h"], "Summarize the leave policy")
+    out = say(client, users["docs"]["h"], "Summarize the leave policy")
     c = out["cards"][0]
     assert c["kind"] == "error" and "OpenAI rejected the API key" in c["body"]
+
+
+def test_delete_own_conversation_only(client, users):
+    out = say(client, users["emp"]["h"], "What can you help me with?")
+    cid = out["conversation_id"]
+    assert client.delete(f"/api/assistant/conversations/{cid}", headers=users["hr"]["h"]).status_code == 404
+    assert client.delete(f"/api/assistant/conversations/{cid}", headers=users["emp"]["h"]).status_code == 204
+    assert client.get(f"/api/assistant/conversations/{cid}", headers=users["emp"]["h"]).status_code == 404
+    items = client.get("/api/assistant/conversations", headers=users["emp"]["h"]).json()["items"]
+    assert cid not in [c["id"] for c in items]

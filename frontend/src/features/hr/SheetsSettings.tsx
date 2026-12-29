@@ -120,7 +120,7 @@ export function HRSettingsTab() {
   const [p, setP] = useState<Policy | null>(null);
   useEffect(() => { if (q.data && !p) setP(q.data); }, [q.data, p]);
   const save = useMutation({
-    mutationFn: () => api<Policy>("/api/hr/settings", { method: "PUT", body: { company: p?.company, recruitment: p?.recruitment, work: p?.work, leave: p?.leave, payroll: p?.payroll } }),
+    mutationFn: () => api<Policy>("/api/hr/settings", { method: "PUT", body: { company: p?.company, recruitment: p?.recruitment, work: p?.work, leave: p?.leave, payroll: p?.payroll, documents: p?.documents, finance: p?.finance } }),
     onSuccess: (r) => { setP(r); toast("HR settings saved.", "success"); void qc.invalidateQueries({ queryKey: ["hr"] }); },
     onError: (e) => toast(e instanceof ApiError ? e.message : String(e), "error"),
   });
@@ -149,12 +149,18 @@ export function HRSettingsTab() {
       </Panel>
       <Panel title="Recruitment">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          {text("recruitment", "candidate_city", "Screen candidates in", "CVs from other cities are listed but not screened")}
-          {text("recruitment", "gmail_query", "Gmail search for CVs", "Gmail search syntax")}
           <label className="flex items-center gap-2 text-sm sm:col-span-2">
-            <input type="checkbox" className="size-4" checked={Boolean(p.recruitment?.include_unknown_location)} onChange={(e) => set("recruitment", "include_unknown_location", e.target.checked)} />
-            Also screen CVs that do not mention any city
+            <input type="checkbox" className="size-4" checked={Boolean(p.recruitment?.location_filter)} onChange={(e) => set("recruitment", "location_filter", e.target.checked)} />
+            Only screen candidates from one city (off: every CV is screened, wherever the candidate lives)
           </label>
+          {text("recruitment", "candidate_city", "City to screen", "Used only when the box above is ticked, or when you name a city in the request")}
+          {text("recruitment", "gmail_query", "Gmail search for CVs", "Gmail search syntax")}
+          {Boolean(p.recruitment?.location_filter) && (
+            <label className="flex items-center gap-2 text-sm sm:col-span-2">
+              <input type="checkbox" className="size-4" checked={Boolean(p.recruitment?.include_unknown_location)} onChange={(e) => set("recruitment", "include_unknown_location", e.target.checked)} />
+              Also screen CVs that do not mention any city
+            </label>
+          )}
         </div>
       </Panel>
       <Panel title="Working hours">
@@ -178,7 +184,15 @@ export function HRSettingsTab() {
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           {num("payroll", "probation_months", "Probation (months)")}
           {num("payroll", "notice_days", "Notice period (days)")}
-          {num("payroll", "tax_withholding_percent", "Income tax withheld (%)", "Set from the current FBR slabs; 0 = not withheld")}
+          <Field label="Income tax" hint={`FBR salaried slabs: ${val("payroll", "tax_year") || "built in"}`}>{(id, d) => (
+            <Select id={id} aria-describedby={d} value={val("payroll", "tax_mode") || (Number(p.payroll?.tax_withholding_percent) > 0 ? "percent" : "fbr_slabs")} onChange={(e) => set("payroll", "tax_mode", e.target.value)}>
+              <option value="fbr_slabs">FBR salaried slabs</option><option value="percent">Flat percent</option><option value="none">Not withheld</option>
+            </Select>
+          )}</Field>
+          {(val("payroll", "tax_mode") || (Number(p.payroll?.tax_withholding_percent) > 0 ? "percent" : "fbr_slabs")) === "percent" &&
+            num("payroll", "tax_withholding_percent", "Flat income tax (%)", "Of each month's taxable pay")}
+          {num("payroll", "house_rent_pct_of_basic", "House rent (% of basic)", "Used to split a gross offer")}
+          {num("payroll", "utilities_pct_of_basic", "Utilities (% of basic)", "Used to split a gross offer")}
           {num("payroll", "eobi_employee_amount", "EOBI employee share (PKR a month)", "Set to the current rate; 0 = none")}
           <Field label="Daily rate for deductions">{(id) => (
             <Select id={id} value={val("payroll", "days_basis")} onChange={(e) => set("payroll", "days_basis", e.target.value)}>
@@ -186,6 +200,31 @@ export function HRSettingsTab() {
             </Select>
           )}</Field>
         </div>
+      </Panel>
+      <Panel title="Finance (tax invoices, purchase requests, salary advances)">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {text("finance", "company_ntn", "Company NTN", "Printed on tax invoices and salary certificates")}
+          {text("finance", "company_strn", "Sales tax registration (STRN)", "Required for a valid sales tax invoice")}
+          {num("finance", "sales_tax_percent", "Sales tax (%)", "Used when a request does not give a rate")}
+          {text("finance", "invoice_prefix", "Invoice number prefix", "INV gives INV-2026-0001")}
+          {num("finance", "payment_terms_days", "Payment terms (days)")}
+          {num("finance", "admin_approval_above", "Admin also approves purchases above (PKR)", "Finance always approves first")}
+          {num("finance", "advance_max_months", "Longest advance repayment (months)")}
+          {num("finance", "advance_max_multiple_of_salary", "Largest advance (months of gross salary)")}
+        </div>
+        <h3 className="mt-4 text-sm font-semibold">Yearly purchase budgets (PKR, July to June)</h3>
+        <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {Object.entries((p.finance?.budgets ?? {}) as Record<string, number>).map(([dept, amount]) => (
+            <Field key={dept} label={dept}>{(id, d) => <Input id={id} aria-describedby={d} inputMode="decimal" value={String(amount ?? 0)} onChange={(e) => set("finance", "budgets", { ...((p.finance?.budgets ?? {}) as Record<string, number>), [dept]: e.target.value === "" ? 0 : Number(e.target.value) })} />}</Field>
+          ))}
+        </div>
+        <p className="mt-2 text-xs text-muted">A request over its department's remaining budget, or for a department with no budget, also needs an administrator's approval.</p>
+      </Panel>
+      <Panel title="Documents">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {num("documents", "policy_ack_days", "Days to acknowledge a policy", "Reminders are for those who have not")}
+        </div>
+        <p className="mt-2 text-xs text-muted">Required on every employee's file: {((p.documents?.required ?? []) as { title: string }[]).map((r) => r.title).join(", ")}. Auto-filing puts invoices in Finance/Invoices, CVs in HR/CVs, policies in Policies, and an employee's own documents in HR/Employee Documents/(their name).</p>
       </Panel>
       <Notice tone="info">The onboarding, induction, compliance and separation checklists use the built-in Karachi (Sindh) templates; each employee's items can be ticked, skipped or retried on their page.</Notice>
       <div><Button variant="primary" busy={save.isPending} onClick={() => save.mutate()}>Save settings</Button></div>

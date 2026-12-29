@@ -7,6 +7,7 @@ import { api, ApiError, newKey } from "../../lib/api";
 import { fmtDate, fmtMoney, humanize } from "../../lib/format";
 import { useToast } from "../../lib/toast";
 import type { FinanceSummary, Page, Payment, Person, ToolResult } from "../../lib/types";
+import { AdvancesTab, CertificatesTab, InvoicesTab, PurchaseRequestsTab } from "./FinanceOps";
 
 const DEPARTMENTS = ["Finance", "HR", "IT", "Operations", "Sales", "Marketing", "Engineering", "Administration"];
 const TYPES = ["full_time", "part_time", "contract", "intern"];
@@ -256,7 +257,7 @@ export function FinancePage() {
   const s = sum.data?.result;
   return (
     <div>
-      <PageHeader title="Finance" description="People records and payments in the Finance Portal. Totals are computed by SQL in the portal, never by a model." />
+      <PageHeader title="Finance" description="People records and payments in the Finance Portal, purchase requests, salary advances, tax invoices and salary certificates. Every amount is computed in code, never by a model." />
       {sum.isError && <ErrorBox error={sum.error} onRetry={() => void sum.refetch()} />}
       {s && (
         <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4" data-testid="finance-summary">
@@ -267,8 +268,14 @@ export function FinancePage() {
           <Stat label="Computed by" value={<span className="text-base">{s.computed_by}</span>} />
         </div>
       )}
-      <Tabs value={tab} onValueChange={setTab} label="Finance sections" tabs={[{ value: "people", label: "People" }, { value: "payments", label: "Payments" }, { value: "departments", label: "By department" }]}>
+      <Tabs value={tab} onValueChange={setTab} label="Finance sections" tabs={[{ value: "people", label: "People" }, { value: "payments", label: "Payments" }, { value: "departments", label: "By department" },
+        { value: "purchases", label: "Purchase requests" }, { value: "advances", label: "Advances" }, { value: "invoices", label: "Tax invoices" },
+        { value: "certificates", label: "Salary certificates" }]}>
         <TabPanel value="people"><PeopleTab /></TabPanel>
+        <TabPanel value="purchases"><PurchaseRequestsTab /></TabPanel>
+        <TabPanel value="advances"><AdvancesTab /></TabPanel>
+        <TabPanel value="invoices"><InvoicesTab /></TabPanel>
+        <TabPanel value="certificates"><CertificatesTab /></TabPanel>
         <TabPanel value="payments"><PaymentsTab /></TabPanel>
         <TabPanel value="departments">
           <Panel title="Payroll by department">

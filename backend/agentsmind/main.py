@@ -26,6 +26,8 @@ from .db.session import SessionLocal, get_engine
 from .departments.comms_docs import router as comms_docs_router
 from .departments.router import router as departments_router
 from .departments.workspaces import router as workspaces_router
+from .documents.router import router as documents_router
+from .finance.router import router as finance_router
 from .hr.router import router as hr_router
 from .internal.router import router as internal_router
 from .log_config import configure_logging, request_id_var
@@ -118,6 +120,8 @@ def create_app() -> FastAPI:
     app.include_router(assistant_router)
     app.include_router(comms_docs_router)
     app.include_router(hr_router)
+    app.include_router(documents_router)
+    app.include_router(finance_router)
     from .mcp.router import router as connectors_router
 
     app.include_router(connectors_router)

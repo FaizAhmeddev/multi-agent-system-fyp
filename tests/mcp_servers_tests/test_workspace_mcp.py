@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from mcphelpers import call, free_port, start
@@ -23,11 +24,17 @@ def ws(tmp_path_factory):
 
 
 def test_tool_list(ws):
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
+    from agentsmind.agents.catalog import READ, TOOLS
+
     tools = {t.name: t for t in call(ws[0], TOKEN, "__list__", None).tools}
-    assert set(tools) == {"gmail_read_inbox", "gmail_send_email", "drive_list_files", "drive_read_file",
-                          "drive_search", "queue_stats", "agent_status"}
+    expected = {n for n, spec in TOOLS.items() if spec.server == "workspace-mcp"}
+    assert set(tools) == expected  # the server serves exactly what the core's catalog knows about
     assert tools["gmail_send_email"].annotations.read_only_hint is False
-    assert all(tools[t].annotations.read_only_hint for t in tools if t != "gmail_send_email")
+    for name, t in tools.items():  # the read-only hint matches the catalog: the core's cache relies on it
+        assert bool(t.annotations.read_only_hint) == (TOOLS[name].risk == READ), name
 
 
 def test_inbox_is_untrusted_and_simulated(ws):
@@ -61,7 +68,8 @@ def test_header_injection_refused(ws):
 def test_drive_list_search_read(ws):
     url = ws[0]
     files = call(url, TOKEN, "drive_list_files", {"folder": "HR/CVs"}).structured_content["items"]
-    assert sorted(f["name"] for f in files) == ["CV_Bilal_Ahmed.txt", "CV_Hostile_Candidate.txt", "CV_Sara_Khan.txt"]
+    assert sorted(f["name"] for f in files) == ["CV_Bilal_Ahmed.txt", "CV_Hostile_Candidate.txt", "CV_Sara_Khan.txt",
+                                                "CV_Usman_Tariq.txt"]
     hits = call(url, TOKEN, "drive_search", {"query": "FastAPI"}).structured_content["items"]
     assert {"CV_Sara_Khan.txt", "Job_Description_Python_Developer.txt"} <= {h["name"] for h in hits}
     sara = next(f for f in files if f["name"] == "CV_Sara_Khan.txt")

@@ -1,6 +1,6 @@
 [project]
 name = "agentsmind"
-version = "0.6.0"
+version = "0.9.3"
 description = "AgentsMind: one workspace, every department."
 requires-python = ">=3.11,<3.13"
 

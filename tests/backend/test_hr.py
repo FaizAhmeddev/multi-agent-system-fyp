@@ -175,7 +175,8 @@ def test_payroll_separation_and_settlement(client, hr):
                                                                     "joining_date": joining, "monthly_salary": 150000})
         eid = r.json()["id"]
     run = client.get("/api/hr/payroll/2026-11", headers=hr["h"]).json()
-    assert run["status"] == "draft" and run["lines"][0]["net"] == 150000
+    # 150,000 a month = 1.8 million a year: FBR slabs 6,000 + 11% of 600,000 = 72,000 a year = 6,000 a month.
+    assert run["status"] == "draft" and run["lines"][0]["tax"] == 6000 and run["lines"][0]["net"] == 144000
     out = say(client, hr["h"], "Sara Khan resigned, last working day 20 November 2026")
     res = approve(client, hr["h"], next(c for c in out["cards"] if c["kind"] == "approval"))
     assert res["outcome"]["status"] == "ok"
@@ -201,3 +202,23 @@ def test_reports_and_excel_export(client, hr):
     assert f.status_code == 200 and f.content[:2] == b"PK"
     out = say(client, hr["h"], "New joiners report for December 2026")
     assert out["cards"][0]["data"]["rows"][0]["name"] == "Zara Ali"
+
+
+def test_onboarding_answer_with_the_full_name_does_not_repeat_it(client, hr):
+    out = say(client, hr["h"], "Create employee profile, welcome email, offer letter, IT ticket, and payroll entry "
+                               "for Ahmed")
+    assert out["cards"][0]["kind"] == "clarify"
+    r = client.post("/api/assistant/messages", headers=hr["h"],
+                    json={"text": "Ahmed Raza, joining 4 January 2027 as QA Engineer, salary 120,000, email "
+                                  "ahmed.raza@example.com", "conversation_id": out["conversation_id"]})
+    card = next(c for c in r.json()["cards"] if c["kind"] == "approval")
+    assert "Onboard Ahmed Raza (QA Engineer" in card["title"] and "Ahmed Ahmed" not in card["title"]
+
+
+def test_email_read_from_a_sentence_is_tidied_and_a_bad_one_is_refused(db):
+    from agentsmind.hr import service as S
+
+    e = S.create_employee(db, {"full_name": "Dot Ended", "email": "nextstepcollections0098@gmail.com."})
+    assert e.email == "nextstepcollections0098@gmail.com"  # the full stop that ended the sentence is dropped
+    with pytest.raises(S.HRError, match="not a valid email"):
+        S.create_employee(db, {"full_name": "Bad Mail", "email": "bad@"})

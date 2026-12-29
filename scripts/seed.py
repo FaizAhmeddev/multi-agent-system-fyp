@@ -32,6 +32,7 @@ DEMO_USERS = [
     ("bilal.qureshi@example.com", "Bilal Qureshi", ["it"]),
     ("sana.malik@example.com", "Sana Malik", ["finance"]),
     ("omar.farooq@example.com", "Omar Farooq", ["employee"]),
+    ("dua.khan@example.com", "Dua Khan", ["documents"]),
 ]
 
 DEMO_CANDIDATES = [

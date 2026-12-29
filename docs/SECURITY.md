@@ -77,6 +77,7 @@ design rule is simple: **the model proposes, code decides, and a person approves
 
 - Every dependency is pinned to an exact version and checked against official sources (`docs/API_VERIFICATION.md`).
 - `scripts/quality.py` runs bandit (medium and high severity), pip-audit and `scripts/secrets_scan.py` (working tree and full git history).
+- pip-audit skips only the advisories listed, each with its reason, in `ACCEPTED_ADVISORIES` in `scripts/quality.py`.
 
 ## Known limits (honest list)
 
@@ -86,6 +87,7 @@ design rule is simple: **the model proposes, code decides, and a person approves
 - In Google mode, one Google account (the one that signed in with `scripts/google_oauth.py`) is shared by everyone who uses Calendar, Gmail and Drive. Roles still limit who can read or send, but per-user Google accounts are not implemented.
 - The sandbox inbox and Drive are shared synthetic data for demos.
 - Injection detection is a heuristic. The real protection is structural: models cannot pick tools, recipients or targets, and every write needs an approval.
+- **orjson advisories PYSEC-2026-4403 to 4406** have no fixed release yet. orjson is installed only because `langgraph-sdk` (unused) requires it, and FastAPI only imports it for `ORJSONResponse`, which AgentsMind does not use, so no AgentsMind code path calls the affected functions. They are accepted in `scripts/quality.py`; raise the pin and drop them when a fixed orjson ships.
 - System email (password reset codes) goes to the admin outbox until an SMTP or Gmail sender for system mail is configured.
 
 ## Reporting

@@ -132,15 +132,21 @@ def test_destructive_tool_requires_explicit_confirmation(client, db, users):
     assert r.status_code == 200 and r.json()["approval"]["status"] == "executed"
 
 
-def test_rejected_approval_never_executes(client, db, users):
+def test_rejected_approval_never_executes(client, db, users, admin_token):
     from agentsmind.agents import gateway
 
     calls = []
     gateway.register_executor("it_create_ticket", lambda args, key: calls.append(1) or {"ticket": "ITK-1"})
     emp = _user(db, users["emp"]["id"])
     out = gateway.call_tool(db, agent="it", tool="it_create_ticket", args={"summary": "wifi"}, user=emp)
+    assert out.approver == "admin"  # a request into IT from outside IT: an administrator decides
     h = auth_header(users["emp"]["token"])
     r = client.post(f"/api/approvals/{out.approval_id}/reject", json={"reason": "duplicate"}, headers=h)
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "admin_approval_required"
+    mine = client.get("/api/approvals?status=pending", headers=h).json()["items"]
+    assert [(a["approver_role"], a["can_decide"]) for a in mine if a["id"] == out.approval_id] == [("admin", False)]
+    r = client.post(f"/api/approvals/{out.approval_id}/reject", json={"reason": "duplicate"},
+                    headers=auth_header(admin_token))
     assert r.status_code == 200 and r.json()["approval"]["status"] == "rejected"
     denied = gateway.call_tool(db, agent="it", tool="it_create_ticket", args={"summary": "wifi"}, user=emp,
                                approval_id=out.approval_id)
@@ -160,7 +166,10 @@ def test_every_allow_listed_tool_exists_and_agents_share_no_department_tools():
 
     assert all(t in TOOLS for ts in AGENT_TOOLS.values() for t in ts)
     assert not any(t.startswith("finance_") for t in AGENT_TOOLS["hr"] | AGENT_TOOLS["it"] | AGENT_TOOLS["documents"])
-    assert not any(t.startswith("it_") for t in AGENT_TOOLS["hr"] | AGENT_TOOLS["finance"])
+    # the one shared seam: HR onboarding issues the new joiner's laptop and company account (roles it + hr only)
+    onboarding = {"it_list_assets", "it_assign_laptop", "it_list_accounts", "it_create_account"}
+    assert not any(t.startswith("it_") for t in (AGENT_TOOLS["hr"] - onboarding) | AGENT_TOOLS["finance"])
+    assert all(TOOLS[t].roles == {"it", "hr"} for t in onboarding)
 
 
 # ── departments ──────────────────────────────────────────────────────────────
@@ -180,7 +189,8 @@ def test_hr_user_gets_403_on_finance_department(client, users, db):
 
 def test_department_list_marks_access_with_reason(client, users):
     items = {d["slug"]: d for d in client.get("/api/departments", headers=auth_header(users["emp"]["token"])).json()["items"]}
-    assert items["communications"]["accessible"] is True
+    assert items["communications"]["accessible"] is False  # the company mailbox: administrators only
+    assert items["it"]["accessible"] is False and items["documents"]["accessible"] is False
     assert items["finance"]["accessible"] is False and items["finance"]["reason"]
     assert set(items) == {"hr", "it", "finance", "documents", "communications"}
 

@@ -1,5 +1,198 @@
 # Changelog
 
+## 0.9.3 (2026-12-29)
+
+### Fixed after testing every prompt in the test list (0.9.3)
+- CV screening has no city filter by default: every CV is screened and its city shown. Name a city in the request ("Python developers in Lahore", "Karachi only") or tick "Only screen candidates from one city" in HR > Settings to filter.
+- IT: "How many laptops are in stock?" lists the IT inventory, and "Create a company email account for Sara Khan" creates the account (filled from her HR record) instead of raising a ticket.
+- Calendar: a bare hour ("tomorrow at 11", "at 3") is read as office hours; "Is Sheraz free tomorrow at 11?" checks availability; "Schedule a 30-minute meeting with Sheraz" is titled "Meeting with Sheraz"; "Move that meeting" moves the one just booked; "Cancel the meeting with Sheraz" never picks an unrelated event.
+- Email: "Email Huzaifa that ..." writes an email (it used to show the inbox); "... and email him the details" takes the person from the meeting step.
+- "Fetch the latest 10 candidate emails" widens its search like screening does; "Find Uzair's CV" also looks through recent attachments by their text.
+- Check-in and leave say which sign-in email has no employee record and how to add it.
+
+### Fixed
+- "find 5 best python dev from email" (and "any C# developer available", "Select 1 Python Developer for a interview screening") now go to HR CV screening. "dev" is understood as developer, and the role is no longer taken from "for a interview screening".
+- CV search in Gmail widens by itself when nothing matches (365 days, then the role words, then any PDF or Word attachment that reads like a CV), and "find in 180 days", "try again" or "yes" after "No CVs found" repeats the search with that window. If nothing is found where you asked, the other CV places are searched too.
+- "Find any C# Developer" no longer loops on "Whose CV should I look for?"; the answer to that question is used.
+- Auto-reply sorts each email into one case (job application or CV, office question, irrelevant, other) and writes only the reply for that case. A reply that restates the rules ("if your email is ...") is rewritten. Replies are signed with the new "Sign replies as" setting, or the company name, never the login's name.
+
+### Changed: data separation
+- Each role sees only its own department tab (plus Hub, Assistant, Approvals, Settings). The IT page is for IT staff; others raise tickets from the Assistant.
+- New role "documents": only the Documents team (and admin) can browse the company Drive and open the Documents page. HR keeps employee documents (filing, missing documents, vault, policy acknowledgements), now as tabs of the HR page, and reads CV files for screening.
+- The Communications page (company inbox and calendar) is for administrators only.
+- A request into another department from the Assistant (HR raising an IT ticket, an employee asking Finance) is approved by an administrator, not the requester. New column approvals.approver_role (migration 0007); the Approvals page shows who requested and who approves.
+- Demo seed adds a Documents user.
+
+## 0.9.2: Fixes from the logs (2026-12-29)
+
+Fixed
+- Reading files from Google Drive: Excel (.xlsx), Word (.docx) and PowerPoint (.pptx) files are now read (each sheet
+  as rows, each slide's text); before, only Google Docs, PDF and text worked and these failed. Reading a folder lists
+  what is in it instead of failing. Other types (images, zip files) get a clear message naming the type.
+- An email address read from a typed request ("... email sara@mail.com.") kept the sentence's full stop, so the
+  onboarding email and payroll enrolment failed. Employee emails are now tidied and checked; an invalid one is asked
+  for instead of failing at the email step.
+
+## 0.9.1: Sign-up page (2026-12-25)
+
+Added
+- "Create an account" on the sign-in page opens a sign-up form (name, work email, password, the access needed and an
+  optional reason). The new account cannot sign in until an administrator approves it in Admin > Users and chooses
+  its roles (or rejects it); the person gets an email when approved. Signing in before that says the account is
+  waiting for approval. Nobody can ask for admin access.
+- Protections: the same answer whether or not the email is already registered (the form does not reveal who has an
+  account), the normal password rules, at most 5 sign-up requests an hour from one network, and optional
+  `SIGNUP_ALLOWED_DOMAINS` (for example `company.pk`) to accept work emails only. `SIGNUP_ENABLED=false` turns the
+  page off.
+- Database migration 0006 (two columns on users).
+- Finance and Documents pages: tabs for purchase requests (approve, reject, record order, budgets), advances, tax
+  invoices, salary certificates, filed documents, missing documents and policy acknowledgements (remind).
+
+## 0.9.0: Document and finance operations (2026-12-18)
+
+Added (Documents agent)
+- Auto-filing: attach files and say "File these in Drive". Each file is recognised (invoice, receipt, CV, contract,
+  offer letter, policy, CNIC copy, degree, experience letter, photo, bank details) with a confidence and the reason,
+  and goes to its folder (Finance/Invoices, HR/CVs, Policies, HR/Employee Documents/<name> ...) after approval. A
+  wrong guess is corrected with "File it as a contract". Documents about an employee go on their record.
+- Missing documents check: "Which employees haven't submitted their CNIC copy?" (or any required document, or all
+  of them). Filed documents and ticked HR checklist items both count.
+- Employee document vault: "Show everything we have for Sara Khan": required documents (on file or missing), CV,
+  HR letters, policy acknowledgements and Drive files with the person's name, with links.
+- Policy acknowledgement: "Send the new leave policy to everyone and track who has read it" emails each employee the
+  policy PDF and a personal one-click acknowledgement link (a public page, no sign-in). "Who has read the leave
+  policy?" shows who has confirmed; "Remind the rest" sends reminders with fresh links.
+
+Added (Finance agent)
+- Purchase requests: "IT needs 3 monitors, about 45,000 each" checks the department's yearly budget (July to June)
+  and raises PR-2026-0001. Finance approves (never the person who asked); above the admin limit, over budget or with
+  no budget set an administrator approves as well; then "Record the order for PR-2026-0001 from Galaxy Computers".
+  Any member of staff can raise and follow their own requests.
+- Salary advances and loans: "Bilal wants a 60,000 advance over 6 months" shows the repayment schedule; once
+  approved, payroll deducts each instalment automatically and closes the advance after the last one.
+- Sales tax invoices: "Make an invoice for Client X, 200,000 plus 18% sales tax" issues INV-2026-0001 as a PDF with
+  the value, sales tax and total shown separately, the company NTN and STRN, and the amount in words.
+- Salary certificates: "Make salary certificates for all employees for tax year 2027" makes one PDF per employee
+  (salary paid and tax deducted, month by month, from approved payroll runs or projected and marked as such) and
+  emails each after approval.
+- HR > Settings: Finance (NTN, STRN, sales tax rate, budgets, approval limit, advance limits) and Documents panels.
+
+Changed
+- Database migration 0005 adds the tables for the above (runs on the next start).
+- The fallback reply offers non-finance staff "Purchase requests" instead of nothing from Finance.
+
+## 0.8.0: Hire and onboard in one request (2026-12-17)
+
+Added
+- One request can now choose candidates and onboard them end to end, for example "Select 2 Python developers from the
+  candidate pool and complete their onboarding end to end ...". Before, the request was split into eight unrelated
+  steps that failed. The HR agent now owns the whole job: it shortlists the top candidates from the recruitment
+  records (screening the CVs first if there are none; anyone flagged for review is left out), asks you to confirm or
+  pick others, asks for each person's salary and joining date, then shows one approval card per person. Approving runs
+  the employee record, checklists, company account and email ID, laptop from IT inventory, offer letter and contract
+  filled from the Drive templates, policy documents from Drive, the onboarding email with everything attached, an IT
+  ticket for the mailbox, payroll and the induction meetings. "Show the onboarding summary" lists the people, pay,
+  laptops, documents sent and everything still pending.
+- Pay worked out from the offer: gross split into basic, house rent (45% of basic) and utilities (10%), income tax
+  from the FBR salaried slabs for tax year 2027 (Finance Act 2026), and net pay. HR > Settings > Payroll has a new
+  tax rule (FBR slabs, flat percent or not withheld) and the allowance percentages. A flat percent saved earlier
+  still applies.
+- IT Helpdesk: laptop inventory and a company directory (page "Inventory and accounts"), with four new it-mcp tools
+  (`it_list_assets`, `it_assign_laptop`, `it_list_accounts`, `it_create_account`), all idempotent.
+- Sample Drive files: offer letter and employment contract templates (HR/Templates), Code of Conduct and IT
+  Acceptable Use Policy (Policies).
+
+Changed
+- Payroll tax now uses the FBR slabs by default instead of 0 when no flat percent is set.
+- The onboarding email can carry up to 8 attachments (was 5).
+
+Added (language model)
+- OpenRouter as the language model provider: set `OPENROUTER_API_KEY` (and `OPENROUTER_MODEL`, default
+  `openai/gpt-4o-mini`) instead of `OPENAI_API_KEY`. The same client is used at OpenRouter's address. Models that do
+  not support JSON mode are asked for JSON in the prompt instead (answers are validated as always). Errors name the
+  provider and the key to check. Settings > Connections shows which provider and model are in use. With both keys
+  set, `LLM_PROVIDER` chooses.
+
+## 0.7.1: Test and security maintenance (2026-12-11)
+
+Fixed
+- `test_parallel_reads_against_real_servers` failed on slower or 2-core machines: it timed the parallel path through
+  the full gateway (checks, database logging, first MCP connection) against bare, already-connected MCP calls. Both
+  paths now go through the gateway after a warm-up, best of three runs. Against local servers each call is mostly
+  client-side CPU (opening the MCP session), which threads cannot overlap, so the test now checks results, order and
+  that parallel costs no more than one by one; the speed-up itself is proven with I/O-bound calls in
+  `test_perf_units.test_run_parallel_keeps_order_and_runs_concurrently`.
+- Assistant page: the message box now stays at the bottom of the window and only the messages scroll. The panel
+  could grow taller than a short or zoomed window (fixed 32rem minimum), and each reply scrolled the whole page
+  (`scrollIntoView`). It now fits the window (`100dvh`) and scrolls only the message list; covered by a new
+  browser test on a 1280 x 620 window.
+- Assistant answers written in Markdown (**bold**, bullet and numbered lists, headings, `code`, links) now show
+  as formatted text instead of raw `**` marks. New `components/ui/RichText.tsx` builds React elements and never
+  uses innerHTML, so text from a CV, email or document cannot inject HTML; only http(s) and mailto links become
+  links. Approval cards still show the exact text that will be sent. Covered by a new browser test.
+- Assistant: answering a follow-up question no longer repeats words ("payroll entry for Ahmed" + "Ahmed Raza, ..."
+  gave "Ahmed Ahmed Raza"); `orchestrator.join_answer` drops the overlap.
+- Assistant: when a step fails, a following email step that would send its result ("find X's CV ... and email
+  it to Y") is skipped with a note instead of asking for a recipient with nothing to send.
+- Chat formatting also shows Markdown tables (used by the Documents agent for figures).
+- Checked end to end in demo mode: all 25 standard prompts (CV/HR, Documents, Documents + Email, Finance file
+  analysis, IT, Onboarding) answer without errors; approved actions ran (emails, IT tickets, onboarding with
+  payroll, IT ticket, welcome email and 6 induction meetings; WhatsApp reported "not connected" as expected).
+- HR screening browser test no longer breaks when a candidate already has a card from an earlier screening.
+- Email to a name ("email it to Huzaifa"): the Email agent looks the name up in AgentsMind's records (users,
+  employees, candidates) and in the From headers of the mailbox. One match goes on the approval card as
+  "Recipient found: Name <address>, found in ..." with a warning to check it; several matches become a question
+  with one button per person; no match asks for the address and says where it looked. Nothing is sent without
+  approval, and text inside emails is never used as an address. `find_contacts` returns every match with its source.
+- bandit B310 on the external-systems health check (a fixed `http://127.0.0.1` URL) is marked as reviewed.
+
+Security
+- pypdf 6.21.2 -> 6.21.4 (CVE-2026-119203 to 119209).
+- orjson PYSEC-2026-4403 to 4406: no fixed release exists; not reachable from AgentsMind (see docs/SECURITY.md).
+  Accepted in `scripts/quality.py` with the reason, to be dropped when a fix ships.
+
+Not changed
+- Each MCP call still opens a new MCP session (about 40 ms of client CPU). Reusing sessions would make every tool call
+  faster and let parallel reads gain on local servers too; left for a later version.
+
+## 0.7.0: Performance and testing; Google sign-in recovery (2026-11-14)
+
+Added
+- **Profiling** (`backend/agentsmind/perf.py`): latency and token usage per LLM model, gateway tool, MCP call,
+  agent and turn (count, errors, avg/p50/p95/max, prompt/completion tokens, cache hits). Every assistant reply
+  stores its own profile in `Message.meta["perf"]` and returns it as `perf`. Admin API: `GET /api/admin/perf`,
+  `GET /api/admin/perf/turns`, `POST /api/admin/perf/reset`. `scripts/profile_turns.py` prints a per-prompt table.
+- **Caching:** read-only MCP results (`MCP_CACHE_SECONDS`, per-tool lifetimes, cleared per server on any write,
+  keyed on URL + token hash); temperature-0 LLM answers (`LLM_CACHE_SECONDS`; invalid JSON is never cached);
+  compiled LangGraph agent graphs (compiled once instead of every turn); one reused OpenAI client (warm HTTP pool).
+- **Parallel tool calls:** `gateway.call_tools_parallel` / `ctx.read_many` run independent reads at once (network
+  on worker threads, all database work on the request thread). CV screening reads Gmail attachments, CV-folder and
+  Drive CVs in parallel and scores CV rubrics in parallel (`PARALLEL_WORKERS`), order and ranking unchanged.
+- **Prompt trimming:** prompts over `LLM_MAX_INPUT_TOKENS` lose the middle of their longest message (system rules
+  trimmed last); JSON schemas are sent without titles; optional `LLM_MAX_OUTPUT_TOKENS`.
+- **Admin > Performance tab** in the web app: turns, LLM calls, tokens and tool calls; MCP and LLM cache hit rates;
+  every operation with avg / p50 / p95 / max and tokens (filter by kind); the last 25 turns with their own profile;
+  auto refresh and Reset. The Assistant header shows the last reply's time, LLM calls, tokens, tools and cache hits.
+- **Tests:** 67 new unit and integration tests (perf utilities, LLM cache/usage/trimming, MCP cache and
+  invalidation, parallel gateway checks and logging, admin perf API, graph reuse, parallel screening, live
+  finance-mcp/it-mcp cache and parallel reads, revoked Google sign-in).
+
+Fixed
+- **Google Calendar and Drive "not connected":** an expired or revoked Google sign-in (`invalid_grant`) raised
+  `RefreshError`, which crashed calendar-mcp at startup and failed every Drive call. It is now caught: the token is
+  moved aside, the servers keep running, `status()` reports `needs_reauth` with the reason and a fix, the launcher
+  re-runs the sign-in, and a temporary network error no longer counts as revoked. Token writes are atomic.
+- **Clarifying answers were glued onto the request** (e.g. "Operations" ended up in the ticket description, and
+  an email body question was asked twice): the agent `State` did not declare `ask`, so LangGraph dropped it.
+- **"Export it as PDF" on an attached file failed** with `KeyError: 'path'`: `attachments.save()` now returns the
+  same shape as `load()` (the upload API still does not show server paths).
+- **Leave requests went to the calendar agent** when they mentioned an event ("casual leave ... for a family
+  event"): explicit leave phrases now score for HR.
+- **New-joiner sheet rows had no Employee ID:** the code is assigned when the workflow runs, so the row now uses
+  the `{{employee.code}}` placeholder.
+- Stale test expectations (finance-mcp now has payroll tools; workspace-mcp tool list; the fourth sample CV), which
+  had kept the whole MCP integration suite from running.
+
 ## 0.6.0: HR ecosystem, real connections, launchers (2026-10-30)
 
 Added

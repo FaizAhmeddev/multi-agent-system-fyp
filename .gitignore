@@ -36,3 +36,7 @@ dist/
 
 # Downloaded tools (cloudflared for the public link)
 tools/
+
+# Test coverage data
+.coverage
+htmlcov/

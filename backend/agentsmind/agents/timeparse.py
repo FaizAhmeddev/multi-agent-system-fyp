@@ -94,7 +94,16 @@ _TIME_RES = [
     re.compile(r"\b(?:at|from|@)?\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)", re.I),
     re.compile(r"\b(?:at|from)\s+(\d{1,2}):(\d{2})\b", re.I),
     re.compile(r"\b(\d{1,2}):(\d{2})\b"),
+    # "tomorrow at 11", "at 3": an hour with no am/pm, read as office hours (7-11 morning, 12-6 afternoon)
+    re.compile(r"\b(?:at|around|by)\s+(\d{1,2})()\b(?!\s*(?:[:.]\d|days?|weeks?|months?|years?|people|persons?|"
+               r"minutes?|mins?|hours?|hrs?|%|st\b|nd\b|rd\b|th\b|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|"
+               r"o'?clock\s*(?:am|pm)))", re.I),
 ]
+
+
+def _office_hour(h: int) -> int:
+    """A bare hour said in an office: 7-11 is morning, 12 is noon, 1-6 is afternoon, 0 and 13-23 as written."""
+    return h + 12 if 1 <= h <= 6 else h
 
 
 def parse_time(text: str) -> time | None:
@@ -111,6 +120,8 @@ def parse_time(text: str) -> time | None:
             if not 1 <= h <= 12:
                 continue
             h = (h % 12) + (12 if ap == "pm" else 0)
+        if i == 3:
+            h = _office_hour(h)
         if 0 <= h <= 23 and 0 <= mi <= 59:
             return time(h, mi)
     return None

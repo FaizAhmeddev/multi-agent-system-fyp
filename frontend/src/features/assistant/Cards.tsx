@@ -2,7 +2,9 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { CircleCheck, CircleX, ExternalLink, Download, TriangleAlert } from "../../components/icons";
 import { Badge, Button, Input, Notice, SimulatedBadge, Table, cx } from "../../components/ui/primitives";
+import { RichText } from "../../components/ui/RichText";
 import { api, ApiError, openFile } from "../../lib/api";
+import { useAuth } from "../../lib/auth";
 import { Link } from "../../lib/router";
 import { useToast } from "../../lib/toast";
 import { humanize } from "../../lib/format";
@@ -79,6 +81,8 @@ export function ApprovalCard({ card }: { card: Card }) {
   const [result, setResult] = useState<ApproveResponse["outcome"] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const destructive = a.risk === "destructive";
+  const { has } = useAuth();
+  const toAdmin = a.approver === "admin" && !has("admin");
   const confirmed = !destructive || !a.confirm_text || typed.trim().toLowerCase() === a.confirm_text.trim().toLowerCase();
 
   const approve = useMutation({
@@ -107,7 +111,8 @@ export function ApprovalCard({ card }: { card: Card }) {
     <div data-testid="approval-card" className={cx("rounded-lg border bg-surface p-4", destructive ? "border-danger" : "border-border-strong")}>
       <Header card={card} />
       <p className="text-sm text-muted">
-        {destructive ? "This permanently changes data. Nothing happens until you approve."
+        {toAdmin ? "This request belongs to another department, so it was sent to an administrator for approval. Nothing happens until they approve it; you can follow it under Approvals."
+          : destructive ? "This permanently changes data. Nothing happens until you approve."
           : a.tool === "hr_run_workflow" ? `Nothing happens until you approve. Then these ${a.details.length} steps run in order; a failed step can be retried from the checklist.`
           : "Nothing happens until you approve."}
       </p>
@@ -131,7 +136,10 @@ export function ApprovalCard({ card }: { card: Card }) {
         </dl>
       )}
       <Warnings items={card.warnings} />
-      {state === "pending" && (
+      {toAdmin && state === "pending" && (
+        <p className="mt-3 text-sm font-medium" role="status" data-testid="approval-sent-to-admin">Waiting for administrator approval</p>
+      )}
+      {!toAdmin && state === "pending" && (
         <div className="mt-4 flex flex-col gap-3">
           {destructive && a.confirm_text && (
             <div className="flex flex-col gap-1.5">
@@ -208,7 +216,7 @@ export function CardView({ card, onOption }: { card: Card; onOption: (text: stri
   return (
     <div data-testid={`card-${card.kind}`} className={cx("rounded-lg border bg-surface p-4", tone)}>
       <Header card={card} />
-      {card.body && <p className="whitespace-pre-wrap break-words text-sm">{card.body}</p>}
+      {card.body && <RichText text={card.body} />}
       <Warnings items={card.warnings} />
       {card.kind === "result" && <ResultTable card={card} />}
       {card.kind === "fallback" && Array.isArray(card.data.capabilities) && (

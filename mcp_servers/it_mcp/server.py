@@ -16,7 +16,9 @@ from mcp_servers.common import PortalClient, make_server, run, setting
 INSTRUCTIONS = (
     "Tools for IT complaint tickets in the IT Helpdesk. it_create_ticket raises a new complaint and returns the "
     "ticket number and a confirmation link to show the user. Status changes follow the workflow "
-    "open -> in_progress -> resolved -> closed (resolved can be reopened; closed is final)."
+    "open -> in_progress -> resolved -> closed (resolved can be reopened; closed is final). "
+    "The inventory tools issue laptops from IT stock (it_assign_laptop) and record company accounts in the IT "
+    "directory (it_create_account); both are idempotent and never give one person a second laptop or account."
 )
 
 server, CFG = make_server(name="it-mcp", title="AgentsMind IT Helpdesk tools", instructions=INSTRUCTIONS,
@@ -152,6 +154,113 @@ def it_add_comment(
     """Add a comment to an open ticket."""
     return _ticket(portal.write("POST", f"/api/v1/tickets/{number}/comments", {"body": body, "internal": False},
                                 actor=actor or None))
+
+
+# ── inventory and company accounts ─────────────────────────────────────────
+Profile = Literal["developer", "standard"]
+Label = Annotated[str, Field(min_length=1, max_length=80)]
+
+
+class AssetOut(BaseModel):
+    tag: str
+    kind: str
+    model: str
+    specs: str
+    serial: str
+    ram_gb: int
+    status: str
+    status_label: str
+    assigned_to_name: str
+    assigned_to_email: str
+    assigned_at: str | None = None
+    software: list[str] = []
+    access: list[str] = []
+
+
+class AssetsPage(BaseModel):
+    items: list[AssetOut]
+    in_stock: int
+
+
+class AssignedLaptop(BaseModel):
+    assigned: bool = Field(description="False when this request (or this person) already had the laptop.")
+    asset: AssetOut
+
+
+class AccountOut(BaseModel):
+    email: str
+    full_name: str
+    personal_email: str
+    department: str
+    job_title: str
+    status: str
+    status_label: str
+    access: list[str] = []
+    created_at: str
+    note: str = ""
+
+
+class AccountsPage(BaseModel):
+    items: list[AccountOut]
+
+
+class CreatedAccount(BaseModel):
+    created: bool = Field(description="False when this person already had an account; the existing one is returned.")
+    account: AccountOut
+
+
+@server.tool(annotations=READ)
+def it_list_assets(
+    status: Literal["in_stock", "assigned", "repair", "retired"] | None = None,
+    assigned_to_email: EmailStr | None = None,
+) -> AssetsPage:
+    """List IT inventory (laptops), with how many are in stock."""
+    d = portal.get("/api/v1/assets", {"status": status, "assigned_to_email": str(assigned_to_email)
+                                      if assigned_to_email else None})
+    return AssetsPage(items=[AssetOut(**a) for a in d["items"]], in_stock=d["in_stock"])
+
+
+@server.tool(annotations=WRITE)
+def it_assign_laptop(
+    employee_name: Annotated[str, Field(min_length=2, max_length=200)],
+    employee_email: EmailStr,
+    idempotency_key: Annotated[str, Field(min_length=8, max_length=100)],
+    department: Annotated[str, Field(max_length=80)] = "",
+    profile: Profile = "standard",
+    software: Annotated[list[Label], Field(max_length=30)] = [],  # noqa: B006
+    access: Annotated[list[Label], Field(max_length=30)] = [],  # noqa: B006
+) -> AssignedLaptop:
+    """Issue a laptop from stock to a person, prepared with the software and access for their profile (developer
+    laptops get the most memory and the development tools)."""
+    body = {"employee_name": employee_name, "employee_email": str(employee_email), "department": department,
+            "profile": profile, "software": software, "access": access}
+    d = portal.write("POST", "/api/v1/assets/assign-laptop", body, idempotency_key=idempotency_key)
+    return AssignedLaptop(assigned=d["assigned"], asset=AssetOut(**d["asset"]))
+
+
+@server.tool(annotations=READ)
+def it_list_accounts(query: Annotated[str | None, Field(max_length=100)] = None) -> AccountsPage:
+    """List company accounts in the IT directory."""
+    return AccountsPage(items=[AccountOut(**c) for c in portal.get("/api/v1/accounts", {"q": query})["items"]])
+
+
+@server.tool(annotations=WRITE)
+def it_create_account(
+    full_name: Annotated[str, Field(min_length=2, max_length=200)],
+    domain: Annotated[str, Field(min_length=3, max_length=120, description="Company email domain, e.g. acme.com")],
+    idempotency_key: Annotated[str, Field(min_length=8, max_length=100)],
+    personal_email: EmailStr | None = None,
+    department: Annotated[str, Field(max_length=80)] = "",
+    job_title: Annotated[str, Field(max_length=200)] = "",
+    profile: Profile = "standard",
+    access: Annotated[list[Label], Field(max_length=30)] = [],  # noqa: B006
+) -> CreatedAccount:
+    """Record a company account (firstname.lastname@domain) and its access in the IT directory. The mailbox itself is
+    created in Google Workspace by IT; the account says so until then."""
+    body = {"full_name": full_name, "domain": domain, "personal_email": str(personal_email) if personal_email
+            else None, "department": department, "job_title": job_title, "profile": profile, "access": access}
+    d = portal.write("POST", "/api/v1/accounts", body, idempotency_key=idempotency_key)
+    return CreatedAccount(created=d["created"], account=AccountOut(**d["account"]))
 
 
 if __name__ == "__main__":

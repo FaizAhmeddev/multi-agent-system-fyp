@@ -50,9 +50,21 @@ def priority_of(text: str) -> str:
     return "medium"
 
 
+STOCK_RE = re.compile(r"\b(in stock|stock|inventory|how many laptops|laptops? (?:are |is )?(?:available|free|left)|"
+                      r"spare laptops?|list (?:the )?(?:laptops|assets)|it assets)\b", re.I)
+ACCOUNT_RE = re.compile(r"\b(create|make|set ?up|open|add|issue|generate|give)\b[^.?!]{0,40}?\b(?:company |work |office |"
+                        r"official )?(?:e-?mail|gmail|workspace)?\s*(?:account|id|address|mailbox)\b", re.I)
+NAME_RE = re.compile(r"\bfor\s+((?:Mr\.?|Ms\.?|Mrs\.?)?\s*[A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})")
+
+
 def _intent(text: str, user) -> str:
     t = text.lower()
     has_no = bool(TICKET_RE.search(text))
+    if not has_no and ACCOUNT_RE.search(text) and NAME_RE.search(text) and \
+            not has_any(t, "locked", "password", "not working", "can't", "cannot", "problem", "issue"):
+        return "account"
+    if not has_no and STOCK_RE.search(text) and not has_any(t, "ticket", "complaint", "not working", "broken"):
+        return "stock"
     if has_no and user.has("it") and has_any(t, "mark", "set", "move", "change status", "resolve", "close", "reopen",
                                               "start working"):
         return "status_change"
@@ -80,6 +92,10 @@ class ITAgent(Agent):
     def score(self, text: str) -> float:
         t = text.lower()
         s = 2.0 if TICKET_RE.search(text) else 0.0
+        if STOCK_RE.search(text) and re.search(r"\b(laptops?|inventory|assets?)\b", t):
+            s += 3.0  # "How many laptops are in stock?"
+        if ACCOUNT_RE.search(text) and NAME_RE.search(text) and re.search(r"\b(company|work|office|official|email)\b", t):
+            s += 3.0  # "Create a company email account for Sara Khan"
         s += sum(1.0 for w in IT_WORDS if re.search(rf"\b{re.escape(w)}\b", t))
         if category_of(t) != "other":
             s += 1.0
@@ -105,6 +121,8 @@ class ITAgent(Agent):
                 return {"intent": intent, "slots": slots, "question": "Which department are you in?",
                         "options": list(DEPARTMENTS), "ask": "department"}
             slots.update(department=dept, category=category_of(text), priority=priority_of(text))
+        if intent == "account":
+            slots["full_name"] = re.sub(r"^(?:Mr|Ms|Mrs)\.?\s+", "", NAME_RE.search(text).group(1)).strip()
         if intent == "status_change":
             t = text.lower()
             slots["status"] = next((v for k, v in STATUS_WORDS.items() if re.search(rf"\b{k}\b", t)), None)
@@ -135,6 +153,18 @@ class ITAgent(Agent):
                 details=[Detail("Requester", f"{ctx.user.name} ({ctx.user.email})"), Detail("Department", s["department"]),
                          Detail("Category", s["category"]), Detail("Priority", s["priority"]),
                          Detail("Description", description[:500])])]}
+        if intent == "stock":
+            d = self.read_or_raise(ctx, "it_list_assets", {})
+            items = d.get("items") or []
+            rows = [{"tag": a.get("asset_tag") or a.get("tag") or a.get("id"), "model": a.get("model", ""),
+                     "status": str(a.get("status", "")).replace("_", " "),
+                     "assigned_to": a.get("assigned_to_name") or a.get("assigned_to_email") or ""} for a in items]
+            free = d.get("in_stock", sum(1 for a in items if a.get("status") == "in_stock"))
+            return {"cards": [Card(kind="result", agent=self.name, title="Laptops in IT inventory",
+                                   body=f"{free} laptop(s) in stock, out of {len(items)} in the inventory.",
+                                   data={"columns": ["tag", "model", "status", "assigned_to"], "rows": rows})]}
+        if intent == "account":
+            return self._account(ctx, s["full_name"])
         if intent == "get":
             t = self.read_or_raise(ctx, "it_get_ticket", {"number": s["number"]})
             body = (f"{t['number']} is {t['status'].replace('_', ' ')} (priority {t['priority']}, category "
@@ -171,6 +201,38 @@ class ITAgent(Agent):
                 summary=f"Add a comment to {s['number']}",
                 details=[Detail("Ticket", s["number"]), Detail("Comment", s["body"][:500])])]}
         # troubleshoot: model text only, no tools; the user can then ask to raise a ticket
+        return self._troubleshoot(ctx, text)
+
+    def _account(self, ctx: Ctx, full_name: str) -> State:
+        """A company account and email ID for a person, filled from their HR record when there is one."""
+        from ...hr import service as HS
+        from ...hr.workflows import company_domain, suggest_email
+
+        db = getattr(ctx, "db", None)
+        emp = None
+        domain = "company.example"
+        if db is not None:
+            pol = HS.get_policy(db)
+            domain = company_domain(pol)
+            found = HS.find_employees(db, full_name, include_separated=False, limit=2)
+            emp = found[0] if len(found) == 1 else None
+        name = emp.full_name if emp else full_name
+        args: dict[str, Any] = {"full_name": name, "domain": domain}
+        if emp is not None:
+            if emp.email:
+                args["personal_email"] = emp.email
+            args.update(department=emp.department or "", job_title=emp.job_title or "")
+            if re.search(r"develop|engineer|programmer|devops", emp.job_title or "", re.I):
+                args["profile"] = "developer"
+        details = [Detail("Person", name), Detail("Company email", suggest_email(name, domain)),
+                   Detail("Access", args.get("profile", "standard"))]
+        if emp is None:
+            details.append(Detail("HR record", "not found: the account is created from the name only"))
+        return {"proposals": [Proposal(tool="it_create_account", args=args,
+                                       summary=f"Create a company account for {name} ({suggest_email(name, domain)})",
+                                       details=details)]}
+
+    def _troubleshoot(self, ctx: Ctx, text: str) -> State:
         r = ctx.llm.complete(P.it_troubleshoot_prompt(text, ctx.user.name), temperature=P.Temperature.IT)
         return {"cards": [Card(kind="text", agent=self.name, title="Troubleshooting steps", body=r.text,
                                simulated=r.simulated, options=["Raise an IT ticket for this"])]}

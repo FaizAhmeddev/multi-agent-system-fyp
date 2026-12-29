@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from ..audit import audit
 from ..auth.deps import client_ip, get_current_user, require_roles
-from ..db.models import Candidate, Conversation, CVRecord, Message, User
+from ..db.models import AgentRun, Candidate, Conversation, CVRecord, Message, User
 from ..db.session import SessionLocal, get_db
 from .service import handle_message
 
@@ -40,7 +40,7 @@ async def upload_attachment(file: UploadFile = File(...), user: User = Depends(g
         raise HTTPException(422, detail={"code": "bad_attachment", "message": str(exc)}) from None
     audit(db, "assistant.attachment", actor_user_id=user.id, actor_email=user.email, target_type="attachment",
           target_id=meta["id"], detail={"name": meta["name"], "size": meta["size"]})
-    return meta
+    return {k: v for k, v in meta.items() if k != "path"}  # never show the server's folder layout
 
 
 @router.get("/assistant/attachments/{aid}")
@@ -125,6 +125,24 @@ def conversation(conversation_id: int, user: User = Depends(get_current_user), d
     return {"id": c.id, "title": c.title,
             "messages": [{"id": m.id, "role": m.role, "content": m.content, "cards": (m.meta or {}).get("cards", []),
                           "created_at": m.created_at.isoformat()} for m in msgs]}
+
+
+@router.delete("/assistant/conversations/{conversation_id}", status_code=204)
+def delete_conversation(conversation_id: int, request: Request, user: User = Depends(get_current_user),
+                        db: Session = Depends(get_db)) -> None:
+    """Delete one of your own conversations and its messages. Approvals and the audit log are kept: they are the
+    record of what was done, not part of the chat."""
+    c = db.get(Conversation, conversation_id)
+    if c is None or c.user_id != user.id:
+        raise HTTPException(404, detail={"code": "not_found", "message": "Conversation not found."})
+    db.query(Message).filter(Message.conversation_id == c.id).delete(synchronize_session=False)
+    db.query(AgentRun).filter(AgentRun.conversation_id == c.id).update({AgentRun.conversation_id: None},
+                                                                      synchronize_session=False)
+    title = c.title
+    db.delete(c)
+    audit(db, "assistant.conversation_deleted", actor_user_id=user.id, actor_email=user.email, ip=client_ip(request),
+          target_type="conversation", target_id=conversation_id, detail={"title": title[:200]})
+    db.commit()
 
 
 # ---------------------------------------------------------------- HR candidates board

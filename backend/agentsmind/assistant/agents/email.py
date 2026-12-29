@@ -1,7 +1,10 @@
 """Email agent: read the inbox, draft replies and new emails. Nothing is sent without an approval.
 
 Recipients come from the user's own words or from the From header of the email being
-answered, never from model output or from text inside an email. Email text is wrapped
+answered, never from model output or from text inside an email. When the user gives only a
+name ("email it to Huzaifa"), the agent looks the name up in AgentsMind's records and in the
+From headers of the user's mailbox: one match goes on the approval card with where it was
+found, several matches become a question with one button per person, and no match is asked for. Email text is wrapped
 as untrusted data before a model sees it, and suspicious messages are flagged.
 """
 from __future__ import annotations
@@ -34,6 +37,10 @@ def _intent(t: str) -> str:
         return "draft_all"
     if has_any(t, "reply", "respond", "answer"):
         return "reply"
+    # "Email Huzaifa that the interview is on Monday": email used as a verb, to a person
+    if re.match(r"\s*(?:please\s+|kindly\s+|can you\s+)?(?:e-?mail|mail|message)\s+(?!(?:me|my|the inbox|inbox|from|"
+                r"with|list|summary|summaries)\b)[a-z@]", t):
+        return "send"
     if has_any(t, "send", "write", "email to", "mail to", "draft an email", "compose") and (
             emails(t) or has_any(t, "email", "mail")):
         if has_any(t, "inbox", "check", "unread", "show", "read my"):
@@ -71,13 +78,28 @@ def _topic(text: str, sender: str = "") -> str:
 
 def _to_name(text: str) -> str:
     """'email to Huzaifa', 'send an email to Sara Khan': the recipient's name, when one is written."""
-    m = re.search(r"\b(?:e-?mail|mail|write|send|message|inform|tell)\s+(?:an?\s+(?:e-?mail|message)\s+)?(?:to\s+)?"
+    m = re.search(r"\b(?i:e-?mail|mail|write|send|message|inform|tell)\s+(?i:an?\s+(?:e-?mail|message)\s+)?(?i:to\s+)?"
                   r"([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b", text)
     if not m or m.group(1).lower() in {"email", "mail", "the", "my", "him", "her", "them", "about"}:
         m = re.search(r"\bto\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b", text)
         if not m or m.group(1).lower() in {"the", "my", "our", "all", "everyone"}:
             return ""
     return m.group(1)
+
+
+def _name_matches(display: str, addr: str, name: str) -> bool:
+    """'Huzaifa' or 'Huzaifa Ali' against a sender: every word of the name is in the display name, or the first word
+    starts the address (huzaifa.ali@...)."""
+    words_ = [w.lower() for w in name.split() if w]
+    shown = display.lower().split()
+    if words_ and all(w in shown for w in words_):
+        return True
+    local = addr.split("@")[0].lower()
+    return bool(words_) and len(words_) == 1 and re.match(rf"{re.escape(words_[0])}(?:[._\-]|\d|$)", local) is not None
+
+
+def _when(date: str) -> str:
+    return date[:10] if date else ""
 
 
 def _context_about(context: str) -> str:
@@ -111,17 +133,33 @@ class EmailAgent(Agent):
             given_to = slots.get("to")
             to = emails(text) or (emails(given_to) if isinstance(given_to, str) else list(given_to or []))
             name = _to_name(text)
+            if not to and not name and re.search(r"\b(him|her|them)\b", text, re.I) and slots.get("context"):
+                # "Schedule a meeting with Huzaifa ... and email him the details": the person from the step before
+                m = re.search(r"\b(?:with|to|for)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b", str(slots["context"]))
+                name = m.group(1) if m else ""
+                if name.split()[-1:] and name.split()[-1].lower() in {"tomorrow", "today", "monday", "tuesday",
+                                                                      "wednesday", "thursday", "friday"}:
+                    name = name.split()[0]
             if not to and name:
-                look = getattr(ctx, "find_contact", None)
-                found = look(name) if look is not None else None
-                if found:
-                    to = [found]
-                    slots["to_found"] = f"{name} <{found}> (from AgentsMind's records)"
+                people = self._contacts(ctx, name)
+                if len(people) == 1:  # one person: use them, and show where the address came from on the approval
+                    p = people[0]
+                    to = [p["email"]]
+                    slots["to_found"] = f"{p['name']} <{p['email']}>, found in {p['source']}"
+                elif people:  # several: the user picks; nothing is guessed
+                    slots.pop("to", None)
+                    return {"intent": intent, "slots": slots, "ask": "to",
+                            "question": f"I found {len(people)} people called {name}. Which one should receive it? "
+                                        "You can also type another address.",
+                            "options": [f"{p['name']} <{p['email']}>" for p in people[:5]]}
             if not to:
                 slots.pop("to", None)
-                who = f"{name}'s email address" if name else "the email address"
-                return {"intent": intent, "slots": slots, "ask": "to",
-                        "question": f"Who should receive it? Give {who}."}
+                if name:
+                    q = (f"I could not find {name} in your mailbox or in AgentsMind's records. What is {name}'s "
+                         "email address?")
+                else:
+                    q = "Who should receive it? Give the email address."
+                return {"intent": intent, "slots": slots, "ask": "to", "question": q}
             given_msg = slots.get("message")
             context = _context_about(str(slots.get("context") or ""))
             ho = slots.get("handoff") or {}
@@ -148,6 +186,29 @@ class EmailAgent(Agent):
         return {"intent": intent, "slots": slots}
 
     # ---------------------------------------------------------------- helpers
+    def _contacts(self, ctx: Ctx, name: str) -> list[dict[str, str]]:
+        """People called `name`: AgentsMind's records first, then senders in the user's mailbox. One entry per address,
+        each with where it was found. Text inside emails is never used; only the From header."""
+        look = getattr(ctx, "find_contacts", None)
+        people: dict[str, dict[str, str]] = {}
+        for p in (look(name) if look is not None else []):
+            people.setdefault(p["email"].lower(), dict(p))
+        r = ctx.read(self.name, "gmail_read_inbox", {"query": f'from:"{name}"', "max_results": 20})
+        if r.ok:
+            for msg in (r.data or {}).get("items", []):
+                display, addr = parseaddr(msg.get("sender", ""))
+                addr = addr.lower()
+                if not addr or "@" not in addr or not _name_matches(display, addr, name):
+                    continue
+                seen = f"your mailbox ({display or addr} emailed you on {_when(msg.get('date', ''))}: " \
+                       f"\"{(msg.get('subject') or '')[:80]}\")"
+                if addr in people:
+                    if "mailbox" not in people[addr]["source"]:
+                        people[addr]["source"] += f" and {seen}"
+                else:
+                    people[addr] = {"name": display or name, "email": addr, "source": seen}
+        return list(people.values())
+
     def _inbox(self, ctx: Ctx, **args) -> dict[str, Any]:
         return self.read_or_raise(ctx, "gmail_read_inbox", {"max_results": 10, **args})
 
@@ -244,9 +305,14 @@ class EmailAgent(Agent):
                               else "") + share + ("\n\nThe file is attached." if files else "") +
                               f"\n\nBest regards,\n{ctx.user.name}")
             mode_sim = bool(self._inbox(ctx, max_results=1).get("simulated", True))
-            warn = [f"Recipient found by name: {s['to_found']}. Check it before approving."] if s.get("to_found") else []
-            return {"proposals": [self._proposal(ctx, to=s["to"], draft=draft, simulated_draft=sim, mode_sim=mode_sim,
-                                                 attachments=files, warnings=warn)]}
+            found = s.get("to_found")
+            warn = [f"You named the recipient, so I looked them up: {found}. Check it is the right person before "
+                    "approving."] if found else []
+            prop = self._proposal(ctx, to=s["to"], draft=draft, simulated_draft=sim, mode_sim=mode_sim,
+                                  attachments=files, warnings=warn)
+            if found:
+                prop.details.insert(1, Detail("Recipient found", found))
+            return {"proposals": [prop]}
         if intent == "reply":
             who = s["who"]
             q = f"from:{who}" if "@" in who else f'from:"{who}"'

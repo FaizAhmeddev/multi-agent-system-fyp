@@ -140,8 +140,14 @@ def _window(a: datetime, b: datetime) -> None:
 
 def _guard(fn, *args, **kw):
     global _backend
+    from mcp_servers.google_common import on_refresh_error, refresh_error_types
+
     try:
         return fn(*args, **kw)
+    except refresh_error_types() as exc:  # the Google sign-in expired or was revoked while running
+        hint = on_refresh_error(exc)
+        _backend = None  # the next call picks the local calendar until the user signs in again
+        raise ToolError(hint) from exc
     except CalendarError as exc:
         if "is not enabled" in str(exc) and getattr(fn, "__self__", None) is _backend and _backend is not None \
                 and _backend.mode == "google":

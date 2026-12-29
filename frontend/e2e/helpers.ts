@@ -15,7 +15,7 @@ function rows(file: string): string[][] {
 }
 
 /* Admin from data/local_credentials.txt (scripts/env_setup.py); demo users from data/seed_credentials.txt (scripts/seed.py). */
-export function creds(who: "admin" | "hr" | "it" | "finance" | "employee"): { email: string; password: string } {
+export function creds(who: "admin" | "hr" | "it" | "finance" | "documents" | "employee"): { email: string; password: string } {
   if (who === "admin") {
     const r = rows("local_credentials.txt").find((x) => x[0] === "AgentsMind");
     if (!r) throw new Error("data/local_credentials.txt has no AgentsMind row. Run scripts/env_setup.py.");
@@ -38,6 +38,6 @@ export async function signIn(page: Page, who: Parameters<typeof creds>[0]) {
 export async function ask(page: Page, text: string) {
   await page.goto("/assistant");
   await page.getByLabel("Message").fill(text);
-  await page.getByRole("button", { name: "Send" }).click();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(page.getByTestId("assistant-message").last()).toBeVisible({ timeout: 45_000 });
 }

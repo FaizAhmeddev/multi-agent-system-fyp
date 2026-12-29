@@ -215,12 +215,14 @@ def test_hostile_email_cannot_trigger_actions(tmp_path, monkeypatch):
     assert not [t for t, _ in ctx.reads if t.startswith("finance_")]
 
 
-def test_send_needs_explicit_address(tmp_path, monkeypatch):
+def test_send_uses_the_written_address_or_shows_where_a_named_one_came_from(tmp_path, monkeypatch):
     ctx = FakeCtx(tmp_path, tools=inbox_tool(tmp_path, monkeypatch))
-    r = run_turn(ctx, "Send an email to Hina about the VPN fix saying it is resolved")
-    assert kinds(r.cards) == ["clarify"]
     r = run_turn(ctx, "Send an email to hina.malik@example.com about the VPN fix saying it is resolved now")
     assert kinds(r.cards) == ["approval"] and ctx.approvals[0]["args"]["to"] == ["hina.malik@example.com"]
+    assert not any(d.label == "Recipient found" for d in r.cards[0].approval.details)  # written by the user
+    r = run_turn(ctx, "Send an email to Hina about the VPN fix saying it is resolved")
+    assert kinds(r.cards) == ["approval"]  # looked up by name: the card says from where, the user approves
+    assert any(d.label == "Recipient found" for d in r.cards[0].approval.details)
 
 
 # ---------------------------------------------------------------- Documents and HR (sandbox drive)
@@ -245,7 +247,10 @@ def drive_tools():
 
 
 def test_documents_summary_and_question(tmp_path):
-    ctx = FakeCtx(tmp_path, roles=("hr",), tools=drive_tools())
+    for role in ("hr", "it", "finance"):  # the company Drive is the Documents team's
+        assert kinds(run_turn(FakeCtx(tmp_path, roles=(role,), tools=drive_tools()),
+                              "Summarize the leave policy").cards) == ["denied"]
+    ctx = FakeCtx(tmp_path, roles=("documents",), tools=drive_tools())
     r = run_turn(ctx, "Summarize the leave policy")
     c = r.cards[0]
     assert c.kind == "text" and c.simulated and c.untrusted and "20 working days" in c.body
@@ -266,9 +271,97 @@ def test_hr_screening_ranks_and_flags_hostile_cv(tmp_path):
     c = r.cards[0]
     assert c.kind == "result" and c.simulated
     rows = {x["candidate"]: x for x in c.data["rows"]}
-    assert set(rows) == {"Sara Khan", "Bilal Ahmed", "Alex Example"}
+    assert set(rows) == {"Sara Khan", "Bilal Ahmed", "Alex Example", "Usman Tariq"}  # no city filter by default
+    assert rows["Usman Tariq"]["location"] == "Lahore"
     assert rows["Sara Khan"]["recommendation"] == "strong match"
     assert rows["Alex Example"]["needs_human_review"] and rows["Alex Example"]["rubric_score"] == 0
     assert not ctx.approvals  # screening never emails, shortlists or rejects anyone
-    assert recorded["role"] == "Python Developer" and len(recorded["rows"]) == 3
+    assert recorded["role"] == "Python Developer" and len(recorded["rows"]) == 4
     assert json.dumps(c.data)  # serialisable for the API
+    only = run_turn(ctx, "Screen the CVs for the Python Developer role, Karachi only").cards[0]
+    assert {x["candidate"] for x in only.data["rows"]} == {"Sara Khan", "Bilal Ahmed", "Alex Example"}
+    assert any("outside Karachi" in w and "Lahore" in w for w in only.warnings)
+
+
+# ---------------------------------------------------------------- answers and dependent steps
+
+@pytest.mark.parametrize("asked,answer,joined", [
+    ("Create employee profile and payroll entry for Ahmed", "Ahmed Raza, joining 4 January",
+     "Create employee profile and payroll entry for Ahmed Raza, joining 4 January"),
+    ("Onboard Sara", "Sara Khan joining 1 Jan", "Onboard Sara Khan joining 1 Jan"),
+    ("Book a meeting with Azib", "tomorrow at 3 pm", "Book a meeting with Azib tomorrow at 3 pm"),
+    ("Raise a ticket", "IT", "Raise a ticket IT"),
+])
+def test_answer_does_not_repeat_the_last_words_of_the_question(asked, answer, joined):
+    from agentsmind.assistant.orchestrator import join_answer
+
+    assert join_answer(asked, answer) == joined
+
+
+def test_email_step_is_skipped_when_the_cv_it_should_send_was_not_found(tmp_path):
+    ctx = FakeCtx(tmp_path, roles=("hr",))
+    r = run_turn(ctx, "Find Uzair's CV, summarize it, and email that CV to Huzaifa")
+    assert [s.agent for s in r.steps] == ["hr", "email"]
+    assert kinds(r.cards) == ["error", "text"] and r.cards[1].title == "Email not prepared"
+    assert r.pending is None and not ctx.approvals  # no pointless "who should receive it?" question
+
+
+def test_only_email_steps_that_send_an_earlier_result_count_as_dependent():
+    from agentsmind.assistant.orchestrator import DEPENDS_ON_EARLIER
+
+    assert not DEPENDS_ON_EARLIER.search("email Huzaifa saying I am on leave tomorrow")
+    assert DEPENDS_ON_EARLIER.search("email it to Huzaifa") and DEPENDS_ON_EARLIER.search("send the summary to Ali")
+
+
+# ---------------------------------------------------------------- recipient by name (human in the loop)
+
+def test_named_recipient_found_in_mailbox_is_shown_for_approval(tmp_path, monkeypatch):
+    ctx = FakeCtx(tmp_path, tools=inbox_tool(tmp_path, monkeypatch))
+    r = run_turn(ctx, "Send an email to Hina saying the VPN fix is done")
+    assert kinds(r.cards) == ["approval"]
+    assert ctx.approvals[0]["args"]["to"] == ["hina.malik@example.com"]
+    card = r.cards[0]
+    found = next(d.value for d in card.approval.details if d.label == "Recipient found")
+    assert "hina.malik@example.com" in found and "your mailbox" in found and "VPN keeps disconnecting" in found
+    assert any("Check it is the right person" in w for w in card.warnings)
+
+
+def test_several_people_with_the_name_means_the_user_picks(tmp_path, monkeypatch):
+    ctx = FakeCtx(tmp_path, tools=inbox_tool(tmp_path, monkeypatch))
+    ctx.find_contacts = lambda name: [{"name": "Usman Ali", "email": "usman.ali@agentsmind.example.com",
+                                       "source": "HR employee records"}]
+    r = run_turn(ctx, "Send an email to Usman saying the meeting moved to 4 pm")
+    assert kinds(r.cards) == ["clarify"] and not ctx.approvals
+    assert "2 people called Usman" in r.cards[0].body
+    assert r.cards[0].options == ["Usman Ali <usman.ali@agentsmind.example.com>",
+                                  "Usman Tariq <usman.tariq@example.com>"]
+    r = run_turn(ctx, r.cards[0].options[1], pending=r.pending)  # the user clicks a button
+    assert kinds(r.cards) == ["approval"] and ctx.approvals[0]["args"]["to"] == ["usman.tariq@example.com"]
+
+
+def test_unknown_name_asks_for_the_address_and_says_where_it_looked(tmp_path, monkeypatch):
+    ctx = FakeCtx(tmp_path, tools=inbox_tool(tmp_path, monkeypatch))
+    r = run_turn(ctx, "Send an email to Huzaifa saying the report is ready")
+    assert kinds(r.cards) == ["clarify"] and not ctx.approvals
+    assert "could not find Huzaifa in your mailbox or in AgentsMind's records" in r.cards[0].body
+    r = run_turn(ctx, "huzaifa@example.com", pending=r.pending)
+    assert kinds(r.cards) == ["approval"] and ctx.approvals[0]["args"]["to"] == ["huzaifa@example.com"]
+
+
+def test_same_person_in_records_and_mailbox_counts_once(tmp_path, monkeypatch):
+    ctx = FakeCtx(tmp_path, tools=inbox_tool(tmp_path, monkeypatch))
+    ctx.find_contacts = lambda name: [{"name": "Sara Khan", "email": "sara.khan@example.com",
+                                       "source": "screened candidates"}]
+    r = run_turn(ctx, "Send an email to Sara Khan saying her interview is on Monday")
+    assert kinds(r.cards) == ["approval"] and ctx.approvals[0]["args"]["to"] == ["sara.khan@example.com"]
+    found = next(d.value for d in r.cards[0].approval.details if d.label == "Recipient found")
+    assert found.startswith("Sara Khan <sara.khan@example.com>, found in screened candidates and your mailbox")
+
+
+def test_name_matching_uses_the_from_header_only():
+    from agentsmind.assistant.agents.email import _name_matches
+
+    assert _name_matches("Huzaifa Ali", "h.ali@x.com", "Huzaifa")
+    assert _name_matches("", "huzaifa.ali@x.com", "Huzaifa")
+    assert not _name_matches("Hassan", "hassan@x.com", "Huzaifa")
+    assert not _name_matches("Ali Raza", "ali@x.com", "Huzaifa Ali")

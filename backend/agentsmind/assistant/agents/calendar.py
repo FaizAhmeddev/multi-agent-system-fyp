@@ -30,7 +30,8 @@ def _intent(text: str) -> str:
         return "cancel"
     if has_any(t, "move", "reschedule", "push", "postpone", "shift", "change the time"):
         return "move"
-    if has_any(t, "am i free", "are we free", "free on", "free at", "availability", "available", "busy"):
+    if has_any(t, "am i free", "are we free", "free on", "free at", "availability", "available", "busy") or \
+            re.search(r"^\s*(?:is|are|will)\b[^?]{0,40}\bfree\b", t):  # "Is Sheraz free tomorrow at 11?"
         return "availability"
     if has_any(t, "what's on", "whats on", "what is on", "show", "list", "agenda", "what meetings", "do i have"):
         return "list"
@@ -49,7 +50,8 @@ def _title(text: str) -> str:
                   r"next|this|from|in)\b|[.,;]|$)", text, re.I)
     if m and len(m.group(1).strip()) > 1:
         return m.group(1).strip()[:200].capitalize()
-    m = re.search(r"\b(?:schedule|book|set up|arrange|organi[sz]e|plan|add|create|put)\s+(?:(?:an|a|the|my|our)\s+)?(.+?)"
+    m = re.search(r"\b(?:schedule|book|set up|arrange|organi[sz]e|plan|add|create|put)\s+(?:(?:an|a|the|my|our)\s+)?"
+                  r"(?:\d+[- ]?(?:minutes?|mins?|hours?|hrs?)[- ]?(?:long\s+)?)?(.+?)"
                   r"(?=\s+(?:tomorrow|today|tonight|on|at|for|with|next|this|from|in|between|before|after|monday|tuesday|"
                   r"wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening)\b|[.,;]|$)", text, re.I)
     if m:
@@ -206,6 +208,12 @@ class CalendarAgent(Agent):
             body = f"You have {len(av['busy'])} busy period(s) {label}: {busy}."
             if free:
                 body += " Free starts: " + ", ".join(f"{x.astimezone(z):%H:%M}" for x in free) + "."
+        other = re.match(r"\s*(?i:is|are|will)\s+([A-Z][a-z]+)\b", state["text"])
+        if other and other.group(1).lower() not in ("i", "we", "it", "there", "the", "my", "our", "this", "that"):
+            who = other.group(1)
+            body = (body.replace("Yes, you are free", "Your calendar is free").replace("You have", "Your calendar has")
+                    + f" I can only see your calendar, not {who}'s: send an invite and {who}'s reply will show if "
+                      f"the time suits them. For example: 'Schedule a meeting with {who} {label}'.")
         return {"cards": [Card(kind="result", agent=self.name, title="Availability", body=body, simulated=av["simulated"],
                                data={"busy": av["busy"], "is_free": av["is_free"]})]}
 
@@ -225,17 +233,48 @@ class CalendarAgent(Agent):
                                        "friday", "saturday", "sunday", "mondays", "tuesdays", "wednesdays",
                                        "thursdays", "fridays", "later", "earlier", "hour", "minutes"}
         want = {w for w in want if not w.isdigit()}
+        specific = want - {"meeting", "meetings", "event", "call", "that", "this", "my", "the", "it", "with", "time",
+                           "invite", "appointment", "please", "minute", "minutes", "30", "link", "meet"}
         if not s["day"]:  # no day named: the first upcoming day that has a match
             items = [e for e in items if parse_iso(e["end"]) > ctx.now]
         if want:
-            scored = [(len(want & words(e["summary"])), e) for e in items]
+            def hay(e: dict) -> set[str]:
+                return words(e["summary"] + " " + " ".join(e.get("attendees") or []) + " " + (e.get("description") or ""))
+            scored = [(len(want & hay(e)), e) for e in items]
             best = max((n for n, _ in scored), default=0)
             if best:
                 items = [e for n, e in scored if n == best]
+            elif specific:  # "the meeting with Sheraz" and no event mentions Sheraz: never pick some other event
+                last = self._last_event(ctx, items) if re.search(r"\b(that|this|it|the last|same)\b", state["text"],
+                                                                  re.I) else None
+                return ([last] if last else []), d["simulated"]
+        if at is None and not specific and re.search(r"\b(that|this|it|same)\b", state["text"], re.I):
+            last = self._last_event(ctx, items)  # "Move that meeting to 3 pm": the one just booked here
+            if last:
+                return [last], d["simulated"]
         if not s["day"] and items:
             first = parse_iso(items[0]["start"]).astimezone(ZoneInfo(ctx.tz)).date()
             items = [e for e in items if parse_iso(e["start"]).astimezone(ZoneInfo(ctx.tz)).date() == first]
         return items, d["simulated"]
+
+    def _last_event(self, ctx: Ctx, items: list[dict]) -> dict | None:
+        """The event this user most recently booked or moved through the Assistant, if it is in `items`."""
+        db = getattr(ctx, "db", None)
+        if db is None:
+            return None
+        from sqlalchemy import select
+
+        from ...db.models import Approval
+
+        rows = db.scalars(select(Approval).where(Approval.requested_by_user_id == ctx.user.id,
+                                                 Approval.tool.in_(("calendar_create_event", "calendar_update_event")),
+                                                 Approval.status == "executed").order_by(Approval.id.desc()).limit(5))
+        by_id = {e["id"]: e for e in items}
+        for a in rows:
+            eid = ((a.result or {}).get("event") or {}).get("id") or (a.arguments or {}).get("event_id")
+            if eid in by_id:
+                return by_id[eid]
+        return None
 
     def _pick(self, ctx: Ctx, items: list[dict], verb: str) -> dict | State:
         if not items:

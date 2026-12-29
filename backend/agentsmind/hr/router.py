@@ -623,7 +623,7 @@ def get_hr_settings(_: User = Depends(HR_ONLY), db: Session = Depends(get_db)) -
 @router.put("/hr/settings")
 def put_hr_settings(body: dict[str, Any], user: User = Depends(HR_ONLY), db: Session = Depends(get_db)) -> dict:
     allowed = {"company", "recruitment", "work", "leave", "payroll", "onboarding", "induction", "compliance",
-               "separation"}
+               "separation", "documents", "finance"}
     bad = set(body) - allowed
     if bad:
         raise HTTPException(422, detail={"code": "validation_error", "message": f"Unknown sections: {sorted(bad)}"})
@@ -639,7 +639,8 @@ _signin: dict[str, Any] = {"running": False, "error": "", "done": False}
 def connections(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
     s = get_settings()
     out = call_tool(db, agent="orchestrator", tool="connections_status", args={}, user=user)
-    return {"openai": s.llm_configured, "model": s.openai_model if s.llm_configured else None,
+    return {"openai": s.llm_configured, "llm_configured": s.llm_configured, "provider": s.llm_label,
+            "model": s.llm_model if s.llm_configured else None,
             "workspace": out.result if out.status == "ok" else {"error": out.error},
             "google_signin": dict(_signin)}
 
@@ -649,6 +650,7 @@ class AutoReplyIn(BaseModel):
     mode: str | None = Field(default=None, pattern="^(off|draft|send)$")
     interval_minutes: int | None = Field(default=None, ge=1, le=240)
     instructions: str | None = Field(default=None, max_length=1000)
+    signature: str | None = Field(default=None, max_length=120)
     max_per_run: int | None = Field(default=None, ge=1, le=200)
     max_per_day: int | None = Field(default=None, ge=1, le=200)
 
@@ -694,6 +696,10 @@ def google_signin(user: User = Depends(require_roles("admin", "hr"))) -> dict:
             load_env()
             run_consent_flow()
             _signin["done"] = True
+            from ..mcp.client import invalidate_server
+
+            for srv in ("workspace-mcp", "calendar-mcp"):  # cached "not connected" answers are stale now
+                invalidate_server(srv)
         except BaseException as exc:  # noqa: BLE001 - shown in the UI
             _signin["error"] = str(exc)[:500]
         finally:

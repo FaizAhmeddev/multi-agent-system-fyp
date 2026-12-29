@@ -153,6 +153,36 @@ class WhatsApp:
 
 # ---------------------------------------------------------------------------- Drive upload
 
+def drive_save(creds, path: str, folder: str, name: str) -> dict[str, Any]:
+    """Upload a file into a folder path such as 'Finance/Invoices', creating missing folders (drive.file scope:
+    only folders AgentsMind created are reused)."""
+    from googleapiclient.http import MediaFileUpload
+
+    from .backends import _build, _exec, clean_folder, clean_name, drive_query_literal
+
+    p = safe_attachment(path)
+    svc = _build("drive", "v3", creds)
+    parent = "root"
+    for part in clean_folder(folder):
+        q = (f"name = '{drive_query_literal(part)}' and mimeType = 'application/vnd.google-apps.folder' and "
+             f"'{parent}' in parents and trashed = false")
+        found = _exec(svc.files().list(q=q, pageSize=1, fields="files(id)"), read=True, what="Drive").get("files", [])
+        if found:
+            parent = found[0]["id"]
+        else:
+            parent = _exec(svc.files().create(body={"name": part, "mimeType": "application/vnd.google-apps.folder",
+                                                    "parents": [parent]}, fields="id"), read=False,
+                           what="Drive folder")["id"]
+    import mimetypes
+
+    mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+    media = MediaFileUpload(str(p), mimetype=mime, resumable=False)
+    d = _exec(svc.files().create(body={"name": clean_name(name), "parents": [parent]}, media_body=media,
+                                 fields="id, name, webViewLink"), read=False, what="Drive upload")
+    return {"id": d["id"], "name": d.get("name", name), "path": "/".join(clean_folder(folder) + [d.get("name", name)]),
+            "web_link": d.get("webViewLink")}
+
+
 def drive_upload(creds, path: str, folder_id: str | None, convert: bool) -> dict[str, Any]:
     from googleapiclient.http import MediaFileUpload
 

@@ -25,31 +25,38 @@ def _executors(tmp_path, monkeypatch):
 @pytest.fixture
 def h(make_user, client):
     out = {}
-    for name, roles in (("hr", ["hr"]), ("emp", ["employee"])):
+    for name, roles in (("hr", ["hr"]), ("emp", ["employee"]), ("docs", ["documents"]), ("boss", ["admin"])):
         u = make_user(f"{name}.ui@example.com", roles)
         out[name] = auth_header(login(client, email=u["email"], password=PW).json()["access_token"])
     return out
 
 
 def test_documents_list_search_read_summary(client, h):
+    for other in ("hr", "emp"):  # the company Drive is the Documents team's
+        assert client.get("/api/documents/files?folder=Policies", headers=h[other]).status_code == 403
+    h = {**h, "hr": h["docs"]}
     files = client.get("/api/documents/files?folder=Policies", headers=h["hr"]).json()["result"]["items"]
-    assert [f["name"] for f in files] == ["Leave_Policy.md"]
+    assert [f["name"] for f in files] == ["Code_of_Conduct.md", "IT_Acceptable_Use_Policy.md", "Leave_Policy.md"]
     hits = client.get("/api/documents/search?q=VPN", headers=h["hr"]).json()["result"]["items"]
     assert any(f["name"] == "VPN_Setup_Guide.md" for f in hits)
-    doc = client.get(f"/api/documents/files/{files[0]['id']}", headers=h["hr"]).json()["result"]
+    leave = next(f for f in files if f["name"] == "Leave_Policy.md")
+    doc = client.get(f"/api/documents/files/{leave['id']}", headers=h["hr"]).json()["result"]
     assert "20 working days" in doc["text"] and doc["untrusted"] is True
-    s = client.post(f"/api/documents/files/{files[0]['id']}/summary", headers=h["hr"]).json()
+    s = client.post(f"/api/documents/files/{leave['id']}/summary", headers=h["hr"]).json()
     assert s["simulated"] and "20 working days" in s["summary"]
     assert client.get("/api/documents/files", headers=h["emp"]).status_code == 403
 
 
 def test_inbox_flags_hostile_email(client, h):
+    assert client.get("/api/communications/inbox", headers=h["emp"]).status_code == 403  # admin only
+    h = {**h, "emp": h["boss"]}
     items = client.get("/api/communications/inbox", headers=h["emp"]).json()["result"]["items"]
     sus = [m for m in items if m["suspicious"]]
     assert len(sus) == 1 and "security-alerts" in sus[0]["sender"]
 
 
 def test_send_with_same_key_sends_once(client, h, tmp_path):
+    h = {**h, "emp": h["boss"]}
     body = {"to": ["hina.malik@example.com"], "subject": "VPN", "body": "Fixed now."}
     hdr = {**h["emp"], "Idempotency-Key": "ui-send-0001"}
     a = client.post("/api/communications/send", headers=hdr, json=body)
@@ -61,6 +68,7 @@ def test_send_with_same_key_sends_once(client, h, tmp_path):
 
 
 def test_calendar_create_list_cancel(client, h):
+    h = {**h, "emp": h["boss"], "hr": h["boss"]}
     tz = ZoneInfo("Asia/Karachi")
     start = (datetime.now(tz) + timedelta(days=2)).replace(hour=10, minute=0, second=0, microsecond=0)
     body = {"summary": "Planning", "start": start.isoformat(), "end": (start + timedelta(minutes=30)).isoformat(),

@@ -39,10 +39,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def attachment_roots() -> list[Path]:
-    """Folders whose files may be attached to an email: AgentsMind's HR letters and reports, files attached in
-    the chat, and the CV folders (so a CV can be forwarded)."""
+    """Folders whose files may be attached to an email: AgentsMind's HR letters and reports, finance documents
+    (tax invoices, salary certificates), files attached in the chat, and the CV folders (so a CV can be forwarded)."""
     data = Path(os.environ.get("WORKSPACE_DATA_DIR") or REPO_ROOT / "data")
-    roots = [(data / "hr_documents").resolve(), (data / "hr_reports").resolve(), (data / "chat_uploads").resolve()]
+    roots = [(data / "hr_documents").resolve(), (data / "hr_reports").resolve(), (data / "chat_uploads").resolve(),
+             (data / "finance_documents").resolve()]
     try:
         from .extras import cv_dirs
 

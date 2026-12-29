@@ -22,12 +22,15 @@ approvals in code, and logs every call.
 """
 from __future__ import annotations
 
+import contextvars
 import logging
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, TypedDict
 
+from .. import perf
 from ..agents.llm import LLMError
 from .cards import ApprovalInfo, Card, Detail
 
@@ -52,6 +55,7 @@ class ToolResult:
     error: str = ""
     code: str = ""
     approval_id: int | None = None
+    approver: str = ""  # "admin": the approval was sent to an administrator
 
     @property
     def ok(self) -> bool:
@@ -91,6 +95,7 @@ class State(TypedDict, total=False):
     intent: str
     slots: dict[str, Any]
     question: str
+    ask: str  # the slot a clarifying question fills (LangGraph drops keys the State does not declare)
     options: list[str]
     cards: list[Card]
     proposals: list[Proposal]
@@ -117,6 +122,17 @@ class Agent:
         return {}
 
     # helpers
+    def permits(self, ctx: Ctx, text: str = "") -> bool:
+        """Whether this user may use the agent for this request (admin always may)."""
+        return ctx.user.has(*self.roles)
+
+    def staff_menu(self, ctx: Ctx) -> tuple[str, tuple[str, ...]] | None:
+        """What the agent offers users outside its roles (most agents: nothing)."""
+        return None
+
+    def read_many(self, ctx: Ctx, calls: list[tuple[str, dict[str, Any]]]) -> list[ToolResult]:
+        return read_many(ctx, self.name, calls)
+
     def read_or_raise(self, ctx: Ctx, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         r = ctx.read(self.name, tool, args)
         if r.status == "denied":
@@ -124,6 +140,19 @@ class Agent:
         if not r.ok:
             raise AgentError(r.error or f"{tool} failed.")
         return r.data
+
+
+def read_many(ctx: Ctx, agent: str, calls: list[tuple[str, dict[str, Any]]]) -> list[ToolResult]:
+    """Several independent reads at once (when the context supports it), results in the order asked.
+
+    DBCtx runs them through gateway.call_tools_parallel; any other context (tests, scripts) reads one by one.
+    """
+    if not calls:
+        return []
+    many = getattr(ctx, "read_many", None)
+    if callable(many):
+        return many(agent, calls)
+    return [ctx.read(agent, t, a) for t, a in calls]
 
 
 def _safe(fn: Callable[[State], State], name: str, agent: str) -> Callable[[State], State]:
@@ -148,18 +177,48 @@ def _jsonable(slots: dict[str, Any]) -> dict[str, Any]:
         return {}
 
 
-def build_graph(agent: Agent, ctx: Ctx):
+_ctx: contextvars.ContextVar[Ctx | None] = contextvars.ContextVar("assistant_ctx", default=None)
+_graphs: dict[int, Any] = {}
+_graphs_lock = threading.Lock()
+
+
+def build_graph(agent: Agent, ctx: Ctx | None = None):
+    """The compiled graph for one agent.
+
+    Without `ctx` the graph is compiled once per agent and reused (compiling cost ~15 ms per agent per turn);
+    its nodes take the turn's context from a context variable that run_agent sets. With `ctx` a private graph
+    bound to that context is compiled (kept for callers that build their own).
+    """
+    if ctx is not None:
+        return _compile(agent, ctx)
+    with _graphs_lock:
+        g = _graphs.get(id(agent))
+        if g is None:
+            g = _graphs[id(agent)] = _compile(agent, None)
+        return g
+
+
+def _compile(agent: Agent, bound: Ctx | None):
     from langgraph.graph import END, START, StateGraph
 
+    def cur() -> Ctx:
+        c = bound if bound is not None else _ctx.get()
+        if c is None:
+            raise RuntimeError("agent graph invoked outside run_agent")
+        return c
+
     def understand(s: State) -> State:
+        ctx = cur()
         ctx.emit({"type": "step", "agent": agent.name, "node": "understand"})
         return agent.understand(ctx, s)
 
     def gather(s: State) -> State:
+        ctx = cur()
         ctx.emit({"type": "step", "agent": agent.name, "node": "gather"})
         return agent.gather(ctx, s)
 
     def propose(s: State) -> State:
+        ctx = cur()
         ctx.emit({"type": "step", "agent": agent.name, "node": "propose"})
         cards = list(s.get("cards", []))
         for p in s.get("proposals", []):
@@ -169,7 +228,8 @@ def build_graph(agent: Agent, ctx: Ctx):
                 cards.append(Card(kind="approval", agent=agent.name, title=p.summary, simulated=p.simulated,
                                   warnings=p.warnings, data={"tool": p.tool, "arguments": p.args},
                                   approval=ApprovalInfo(id=r.approval_id, tool=p.tool, risk=risk, summary=p.summary,
-                                                        details=p.details, confirm_text=p.confirm_text)))
+                                                        details=p.details, confirm_text=p.confirm_text,
+                                                        approver=getattr(r, "approver", "") or "")))
             elif r.status == "denied":
                 cards.append(Card(kind="denied", agent=agent.name, title="Not allowed", body=r.error))
             else:
@@ -178,7 +238,7 @@ def build_graph(agent: Agent, ctx: Ctx):
         return {"cards": cards}
 
     def respond(s: State) -> State:
-        out = agent.respond(ctx, s) or {}
+        out = agent.respond(cur(), s) or {}
         cards = list(out.get("cards", s.get("cards", [])))
         if s.get("reply"):
             cards.insert(0, Card(kind="text", agent=agent.name, title=agent.title, body=s["reply"]))
@@ -225,6 +285,11 @@ def build_graph(agent: Agent, ctx: Ctx):
 
 
 def run_agent(agent: Agent, ctx: Ctx, text: str, slots: dict[str, Any] | None = None) -> list[Card]:
-    graph = build_graph(agent, ctx)
-    final = graph.invoke({"text": text, "slots": dict(slots or {}), "cards": [], "proposals": []})
+    graph = build_graph(agent)
+    token = _ctx.set(ctx)
+    try:
+        with perf.timed("agent", agent.name):
+            final = graph.invoke({"text": text, "slots": dict(slots or {}), "cards": [], "proposals": []})
+    finally:
+        _ctx.reset(token)
     return list(final.get("cards", []))

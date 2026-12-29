@@ -21,6 +21,7 @@ function ApprovalDialog({ a, onClose }: { a: Approval; onClose: () => void }) {
   const [confirmed, setConfirmed] = useState("");
   const [outcome, setOutcome] = useState<ApproveResponse["outcome"] | null>(null);
   const destructive = a.risk === "destructive";
+  const canDecide = a.can_decide !== false;
   const decide = useMutation({
     mutationFn: (kind: "approve" | "reject") =>
       api<ApproveResponse | { approval: Approval }>(`/api/approvals/${a.id}/${kind}`, {
@@ -46,7 +47,7 @@ function ApprovalDialog({ a, onClose }: { a: Approval; onClose: () => void }) {
       description={`${humanize(a.agent)} agent, tool ${a.tool}. Requested ${fmtDateTime(a.created_at)}.`}
       wide
       footer={
-        a.status === "pending" && !outcome ? (
+        a.status === "pending" && !outcome && canDecide ? (
           <>
             <Button onClick={() => decide.mutate("reject")} busy={decide.isPending && decide.variables === "reject"}>
               Reject
@@ -69,7 +70,12 @@ function ApprovalDialog({ a, onClose }: { a: Approval; onClose: () => void }) {
         <div className="flex items-center gap-2">
           <StatusBadge status={outcome ? (outcome.status === "ok" ? "executed" : "failed") : a.status} />
           {destructive && <Badge tone="danger">Destructive</Badge>}
+          {a.approver_role === "admin" && <Badge tone="warning">Administrator approval</Badge>}
         </div>
+        {a.requested_by && <p className="text-sm text-muted">Requested by {a.requested_by}</p>}
+        {a.status === "pending" && !canDecide && (
+          <Notice>This request belongs to another department, so an administrator approves or rejects it.</Notice>
+        )}
         <div>
           <p className="mb-1 text-sm font-medium">Exactly what will run</p>
           <pre className="max-h-72 overflow-auto rounded-md border border-border bg-surface-2 p-3 font-mono text-xs">
@@ -110,7 +116,7 @@ export function ApprovalsPage() {
     <div>
       <PageHeader
         title="Approvals"
-        description="Every email, booking, ticket and record change waits here until a person approves it. Form submissions you make yourself are recorded as approved by you."
+        description="Every email, booking, ticket and record change waits here until a person approves it. Requests into another department (for example HR raising an IT ticket) are approved by an administrator. Form submissions you make yourself are recorded as approved by you."
       />
       <Tabs value={status} onValueChange={setStatus} tabs={tabs} label="Approval status">
         <TabPanel value={status}>
@@ -122,6 +128,8 @@ export function ApprovalsPage() {
               columns={[
                 { key: "summary", header: "Action", render: (a: Approval) => <span className="font-medium">{a.summary}</span> },
                 { key: "agent", header: "Agent", render: (a) => humanize(a.agent) },
+                { key: "requested_by", header: "Requested by", render: (a) => a.requested_by ?? "" },
+                { key: "approver_role", header: "Approver", render: (a) => (a.approver_role === "admin" ? <Badge tone="warning">Administrator</Badge> : "You") },
                 { key: "risk", header: "Risk", render: (a) => (a.risk === "destructive" ? <Badge tone="danger">Destructive</Badge> : <Badge>Write</Badge>) },
                 { key: "status", header: "Status", render: (a) => <StatusBadge status={a.status} /> },
                 { key: "created_at", header: "Requested", render: (a) => fmtDateTime(a.created_at) },

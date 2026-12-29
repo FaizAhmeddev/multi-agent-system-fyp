@@ -118,7 +118,7 @@ class ConnectorsAgent(Agent):
             rows = [{"tool": t["name"], "kind": t["risk"], "what it does": t["description"][:120]} for t in tools]
             return {"cards": [Card(kind="result", agent=self.name, title=f"{c.title}: available tools",
                                    body="A language model is needed to use these tools from a request. Set "
-                                        "OPENAI_API_KEY in .env.", simulated=True,
+                                        "OPENROUTER_API_KEY or OPENAI_API_KEY in .env.", simulated=True,
                                    data={"columns": ["tool", "kind", "what it does"], "rows": rows})]}
         by_name = {t["name"]: t for t in tools}
         menu = "\n".join(f"- {t['name']} [{'read' if t['risk'] == READ else 'needs approval'}]: "

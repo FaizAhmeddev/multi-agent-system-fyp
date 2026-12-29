@@ -15,8 +15,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from .... import perf
 from ....hr import calc
-from ...base import AgentError, Ctx, Proposal
+from ...base import AgentError, Ctx, Proposal, read_many
 from ...cards import Card, Detail
 from . import parse as P
 
@@ -176,6 +177,11 @@ def employee_fields(ctx: Ctx, slots: dict[str, str], name: str, base: dict[str, 
     for k in ("email", "phone", "job_title", "department", "manager", "location"):
         if slots.get(k):
             out[k] = slots[k]
+    if out.get("email"):
+        try:
+            out["email"] = S.clean_email(out["email"])  # 'sara@mail.com.' read from a sentence -> 'sara@mail.com'
+        except S.HRError:
+            out.pop("email")  # not a valid address: ask for it rather than fail at the email step
     if slots.get("salary"):
         amt = P.to_amount(slots["salary"])
         if amt:
@@ -319,7 +325,7 @@ def _top_count(txt: str) -> int | None:
 
 
 def gather_cvs(ctx: Ctx, role: str, sources: set[str], notes: list[str],
-               recent: int | None = None) -> list[dict[str, Any]]:
+               recent: int | None = None, days: int | None = None) -> list[dict[str, Any]]:
     """CV texts from Gmail attachments, the CV folders and Drive. Each source is optional."""
     pol = policy_of(ctx)
     out: list[dict[str, Any]] = []
@@ -330,7 +336,7 @@ def gather_cvs(ctx: Ctx, role: str, sources: set[str], notes: list[str],
     for src in ("gmail", "folder", "drive"):
         if src in sources:
             try:
-                out += _from_source(ctx, src, role, pol, notes, recent)
+                out += _from_source(ctx, src, role, pol, notes, recent, days)
             except AgentError as exc:
                 notes.append(f"{src}: {exc}")
             except Exception as exc:  # noqa: BLE001 - one source failing must not stop the others
@@ -344,37 +350,76 @@ def gather_cvs(ctx: Ctx, role: str, sources: set[str], notes: list[str],
     return uniq
 
 
+def _gmail_queries(pol: dict[str, Any], role: str, recent: int | None, days: int | None) -> list[tuple[str, bool]]:
+    """Searches to try in order, each with 'broad' (True when any PDF/Word attachment is taken and checked for CV
+    sections). An HR's CVs often have neither 'CV' nor the role in the subject, or are older than the default."""
+    if recent:
+        return [("newer_than:365d", True)]  # every attachment in the newest emails: keep only real CVs
+    first = _gmail_cv_query(pol, role, days)
+    out = [(first, False)]
+    if not days:
+        out.append((_gmail_cv_query(pol, role, 365), False))
+    words = " ".join(w for w in re.findall(r"[A-Za-z+#]+", role) if len(w) > 1)
+    if words:
+        out.append((f"{words} newer_than:{days or 365}d", False))
+    out.append((f"newer_than:{days or 365}d", True))
+    seen, uniq = set(), []
+    for q, broad in out:
+        if q not in seen:
+            seen.add(q)
+            uniq.append((q, broad))
+    return uniq
+
+
 def _from_source(ctx: Ctx, src: str, role: str, pol: dict[str, Any], notes: list[str],
-                 recent: int | None = None) -> list[dict[str, Any]]:
+                 recent: int | None = None, days: int | None = None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     sources = {src}
     if "gmail" in sources:
-        query = "newer_than:365d" if recent else _gmail_cv_query(pol, role)
-        r = ctx.read("hr", "gmail_find_attachments", {"query": query, "max_messages": recent or 40})
-        if r.ok:
+        r, items, broad, tried, query = None, [], False, [], ""
+        for query, broad in _gmail_queries(pol, role, recent, days):  # noqa: B007 - the last one is used below
+            r = ctx.read("hr", "gmail_find_attachments", {"query": query, "max_messages": recent or 40})
+            if not r.ok:
+                break
+            tried.append(query)
             items = r.data["items"][:60]
+            if items:
+                break
+        if r is not None and r.ok:
             if not items:
-                notes.append(f"Gmail: no email with a PDF or Word attachment matched the search '{query}' "
-                             f"({'the newest ' + str(recent) + ' emails with attachments' if recent else 'all mail'}"
-                             f"; {r.data.get('searched', 'unknown')} email(s) with attachments looked at).")
+                notes.append("Gmail: no email with a PDF or Word attachment matched these searches: "
+                             + "; ".join(f"'{q}'" for q in tried) + ".")
+            elif len(tried) > 1:
+                notes.append(f"Gmail: nothing matched '{tried[0]}', so the search was widened to '{query}'.")
+            picked = []
             for a in items:
                 hint = re.search(r"\b(cv|resume|curriculum|profile|application|candidate)\b|"
                                  + re.escape(role.split()[0].lower()), f"{a['filename']} {a['subject']}".lower())
                 if not hint and not re.search(r"\.(pdf|docx)$", a["filename"].lower()):
                     continue  # plain-text attachments only when the email says it is a CV
-                d = ctx.read("hr", "gmail_read_attachment", {"message_id": a["message_id"],
-                                                             "attachment": a["attachment"]})
+                picked.append(a)
+            reads = read_many(ctx, "hr", [("gmail_read_attachment", {"message_id": a["message_id"],
+                                                                     "attachment": a["attachment"]}) for a in picked])
+            not_cv: list[str] = []
+            for a, d in zip(picked, reads, strict=True):  # downloaded in parallel, kept in mailbox order
+                if d.ok and broad and not looks_like_cv(d.data["text"]):
+                    not_cv.append(a["filename"])
+                    continue
                 if d.ok:
                     out.append({"source": "gmail", "ref": f"gmail:{a['message_id']}:{a['attachment']}",
                                 "name": a["filename"], "text": d.data["text"], "from": a["sender"],
                                 "subject": a.get("subject", ""), "path": d.data.get("saved_path", "")})
-        else:
+            if not_cv:
+                notes.append(f"Skipped {len(not_cv)} attachment(s) that are not CVs (no contact details or CV "
+                             f"sections): {', '.join(not_cv[:8])}{'...' if len(not_cv) > 8 else ''}.")
+        elif r is not None:
             notes.append(f"Gmail: {r.error}")
     if "folder" in sources:
         r = ctx.read("hr", "cv_folder_list", {"max_files": 200})
         if r.ok:
-            for f in r.data["items"][:60]:
-                d = ctx.read("hr", "cv_folder_read", {"file_id": f["id"]})
+            files = r.data["items"][:60]
+            reads = read_many(ctx, "hr", [("cv_folder_read", {"file_id": f["id"]}) for f in files])
+            for f, d in zip(files, reads, strict=True):
                 if d.ok:
                     out.append({"source": "folder", "ref": f["id"], "name": f["name"], "text": d.data["text"],
                                 "from": f["folder"], "path": f.get("path", "")})
@@ -384,8 +429,9 @@ def _from_source(ctx: Ctx, src: str, role: str, pol: dict[str, Any], notes: list
         r = ctx.read("hr", "drive_search", {"query": "CV", "page_size": 50})
         if r.ok:
             items = [f for f in r.data["items"] if re.search(r"\b(cv|resume)\b", f["name"].replace("_", " "), re.I)]
-            for f in items[:30]:
-                d = ctx.read("hr", "drive_read_file", {"file_id": f["id"]})
+            items = items[:30]
+            reads = read_many(ctx, "hr", [("drive_read_file", {"file_id": f["id"]}) for f in items])
+            for f, d in zip(items, reads, strict=True):
                 if d.ok:
                     out.append({"source": "drive", "ref": f["id"], "name": f["name"], "text": d.data["text"],
                                 "from": "Google Drive"})
@@ -394,13 +440,59 @@ def _from_source(ctx: Ctx, src: str, role: str, pol: dict[str, Any], notes: list
     return out
 
 
-def _gmail_cv_query(pol: dict[str, Any], role: str) -> str:
+def _gmail_cv_query(pol: dict[str, Any], role: str, days: int | None = None) -> str:
     """The HR's Gmail search, widened with the role ("Python Developer" CVs often say only that)."""
     q = pol["recruitment"]["gmail_query"]
     role = re.sub(r"[\"()]", " ", role).strip()
     if role and role.lower() not in q.lower() and q.startswith("("):
         q = q.replace(")", f' OR "{role}")', 1)
+    if days:
+        q = re.sub(r"\s*newer_than:\d+[dmy]\b", "", q).strip() + f" newer_than:{days}d"
     return q
+
+
+PK_CITIES = ("karachi", "lahore", "islamabad", "rawalpindi", "faisalabad", "multan", "peshawar", "quetta", "hyderabad",
+             "sukkur", "sialkot", "gujranwala", "abbottabad", "bahawalpur", "sargodha", "larkana")
+
+
+def _location_rule(rec: dict[str, Any], txt: str) -> tuple[dict[str, Any], bool]:
+    """(the location settings for this search, whether to filter by city). No filter unless the request names a
+    city ("in Lahore", "Karachi only") or HR turned the city filter on in settings."""
+    m = re.search(r"\b(" + "|".join(PK_CITIES) + r")\b", txt, re.I)
+    if m:
+        name = m.group(1).lower()
+        if name == rec.get("candidate_city", "").lower() or name in [a.lower() for a in rec.get("city_aliases", [])]:
+            return rec, True
+        return {**rec, "candidate_city": name.title(), "city_aliases": [name], "areas": []}, True
+    return rec, bool(rec.get("location_filter"))
+
+
+def _days_window(txt: str) -> int | None:
+    """'in 180 days', 'last 6 months', 'past year': how far back to search the mailbox."""
+    t = txt.lower()
+    m = re.search(r"\b(?:in|within|last|past|over|from)\s+(?:the\s+)?(?:last\s+|past\s+)?(\d{1,4})\s*"
+                  r"(days?|weeks?|months?|years?)\b(?!\s+(?:of\s+)?(?:work\s+)?experience)", t)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)[0]
+        return min(n * {"d": 1, "w": 7, "m": 30, "y": 365}[unit], 3650)
+    if re.search(r"\b(?:last|past|this|one|a)\s+year\b", t):
+        return 365
+    if re.search(r"\b(?:all|any|whole|entire)\s+(?:time|mail|mailbox|inbox|emails?)\b|\ball the emails\b", t):
+        return 3650
+    return None
+
+
+CV_WORDS = re.compile(r"\b(experience|education|skills?|projects?|university|bachelor|b\.?s\.?c?s?|degree|objective|"
+                      r"certifications?|internship|employment|profile|summary|languages)\b", re.I)
+
+
+def looks_like_cv(text: str) -> bool:
+    """A document with the usual CV sections and contact details at the top (used when the search takes any
+    attachment: "the last 20 emails", or a search widened to every PDF and Word file). A project report or a diagram
+    is not screened as a candidate."""
+    top = text[:2500]
+    contact = bool(P.EMAIL_RE.search(top) or P.PHONE_RE.search(top) or re.search(r"linkedin\.com/in/", top, re.I))
+    return contact and len({w.lower() for w in CV_WORDS.findall(text[:6000])}) >= 3
 
 
 def h_screen(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, Any]:
@@ -408,6 +500,7 @@ def h_screen(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, Any]:
 
     pol = policy_of(ctx)
     role = slots.get("job_title") or _role_only(txt)
+    role = re.sub(r"\bdevs?\b", "Developer", role or "", flags=re.I).strip()
     if not role:
         return {"question": "For which role? (for example: Screen CVs for the Python Developer role)"}
     t = txt.lower()
@@ -423,28 +516,44 @@ def h_screen(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, Any]:
     recent, top = _recent_count(txt), _top_count(txt)
     if recent:
         sources = {"gmail"}
-    cvs = gather_cvs(ctx, role, sources, notes, recent)
+    days = _days_window(txt)
+    cvs = gather_cvs(ctx, role, sources, notes, recent, days)
+    rest = {"gmail", "folder", "drive"} - sources
+    if not cvs and rest and not recent:  # nothing where the HR asked: look in the other CV places too
+        cvs = gather_cvs(ctx, role, rest, notes, None, days)
+        if cvs:
+            notes.append("Nothing was found in " + ", ".join(sorted(sources)) + "; these CVs came from "
+                         + ", ".join(sorted({c["source"] for c in cvs})) + ".")
+        sources = sources | rest
     if not cvs:
         raise AgentError("No CVs found (looked in " + ", ".join(sorted(sources)) + "). " + " ".join(notes) +
                          " CVs are read from PDF or Word attachments in Gmail, from the CV folders (data\\cvs or "
                          "HR_CV_DIRS) and from Drive files named CV or resume.")
-    rec = pol["recruitment"]
+    rec, filtering = _location_rule(pol["recruitment"], txt)
     city = rec["candidate_city"]
     rows, out_city, no_city = [], [], []
-    for i, cv in enumerate(cvs, 1):
-        ctx.emit({"type": "step", "agent": "hr", "node": "gather", "detail": f"CV {i} of {len(cvs)}"})
+    todo: list[tuple[dict[str, Any], str]] = []
+    for cv in cvs:
         inside, where = calc.location_match(cv["text"], rec)
-        if inside is False:
+        shown = city if inside else (where if inside is False else "not stated")
+        if filtering and inside is False:
             out_city.append(f"{cv['name']} ({where})")
             continue
-        if inside is None and not rec.get("include_unknown_location"):
+        if filtering and inside is None and not rec.get("include_unknown_location"):
             no_city.append(cv["name"])
             continue
-        r = screen(cv["text"], jd_text, ctx.llm, source=cv["ref"])
+        todo.append((cv, shown))
+    ctx.emit({"type": "step", "agent": "hr", "node": "gather", "detail": f"Screening {len(todo)} CV(s)"})
+    # Each CV's rubric is one independent LLM call: run them side by side (order is kept).
+    screened = perf.run_parallel(lambda item: screen(item[0]["text"], jd_text, ctx.llm, source=item[0]["ref"]), todo)
+    for i, ((cv, shown), r) in enumerate(zip(todo, screened, strict=True), 1):
+        ctx.emit({"type": "step", "agent": "hr", "node": "gather", "detail": f"CV {i} of {len(todo)}"})
+        if isinstance(r, BaseException):
+            raise r
         em = P.EMAIL_RE.search(cv["text"])
         ph = P.PHONE_RE.search(cv["text"])
         rows.append({"candidate": r.candidate_label, "file": cv["name"], "file_id": cv["ref"], "source": cv["source"],
-                     "location": city if inside else "not stated", "email": em.group(0).lower() if em else "",
+                     "location": shown, "email": em.group(0).lower() if em else "",
                      "phone": ph.group(0) if ph else "", "rubric_score": r.rubric_score,
                      "keyword_score": r.keyword_score, "recommendation": r.recommendation,
                      "needs_human_review": r.needs_human_review, "review_reasons": r.review_reasons,
@@ -471,7 +580,8 @@ def h_screen(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, Any]:
     if sim:
         warnings.append("Simulated rubric: no language model is configured, so a deterministic stand-in rated the "
                         "criteria.")
-    body = (f"{best}Found {len(cvs)} CV(s) in {', '.join(sorted(sources))}; screened {len(rows)} {city} candidate(s) against "
+    who = f"{city} candidate(s)" if filtering else "candidate(s)"
+    body = (f"{best}Found {len(cvs)} CV(s) in {', '.join(sorted(sources))}; screened {len(rows)} {who} against "
             f"the {jd_src}. {sum(1 for x in rows if x['needs_human_review'])} need human review. Scores rank skills "
             "and experience only; protected details were removed first. Next: 'Issue an offer letter to <name>'.")
     return {"cards": [Card(kind="result", agent="hr", title=f"CV screening: {role}", body=body, simulated=sim,
@@ -491,12 +601,17 @@ def h_cv_find(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, Any]:
     handed to a following 'email it to ...' step."""
     m = re.search(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)'s\s+(?i:cv|resume)\b", txt) or \
         re.search(r"\b(?i:cv|resume)\s+of\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)", txt) or \
-        re.search(r"\b([a-z]+)'s\s+(?:cv|resume)\b", txt, re.I) or re.search(r"\b(?:cv|resume)\s+of\s+([a-z]+)", txt, re.I)
+        re.search(r"\b([a-z]+)'s\s+(?:cv|resume)\b", txt, re.I) or re.search(r"\b(?:cv|resume)\s+of\s+([a-z]+)", txt, re.I) or \
+        re.search(r"\b(?i:find|get|fetch|locate|pull)\s+([A-Za-z]+(?:\s+[A-Z][a-z]+)?)\s+(?i:cv|resume)\b", txt)
     name = m.group(1).strip() if m else ""
     name = re.sub(r"^(?:Find|Get|Show|Open|Fetch|Locate|Pull|Search)\s+", "", name).strip()
     name = " ".join(w.capitalize() for w in name.split())
+    if not name and slots.get("cv_name"):  # the answer to "Whose CV should I look for?"
+        name = " ".join(w.capitalize() for w in re.findall(r"[A-Za-z][A-Za-z.'-]*", slots["cv_name"])[:4])
+    if not name and _role_only(txt):  # "Find any C# Developer": a search for candidates, not one person's CV
+        return h_screen(ctx, txt, {k: v for k, v in slots.items() if k != "job_title"})
     if not name:
-        return {"question": "Whose CV should I look for? Give the person's name."}
+        return {"question": "Whose CV should I look for? Give the person's name.", "ask": "cv_name"}
     notes: list[str] = []
     want = [w.lower() for w in name.split()]
 
@@ -524,7 +639,9 @@ def h_cv_find(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, Any]:
         else:
             notes.append(f"Gmail: {r.error}")
         if not found:
-            for c in gather_cvs(ctx, name, {"folder", "drive"}, notes):
+            # Gmail may index only the subject and sender: also look through recent CV attachments by their text
+            where = {"folder", "drive"} | ({"gmail"} if r.ok and not r.data["items"] else set())
+            for c in gather_cvs(ctx, name, where, notes):
                 if hit(c):
                     found.append(c)
                     break
@@ -560,7 +677,15 @@ def h_candidate_emails(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, A
     m = re.search(r"\b(\d{1,3})\b", txt)
     n = min(int(m.group(1)), 50) if m else 10
     pol = policy_of(ctx)
-    r = ctx.read("hr", "gmail_find_attachments", {"query": pol["recruitment"]["gmail_query"], "max_messages": n})
+    query = pol["recruitment"]["gmail_query"]
+    r = ctx.read("hr", "gmail_find_attachments", {"query": query, "max_messages": n})
+    if r.ok and not r.data["items"]:  # applicants often write neither "CV" nor "resume": take the newest PDFs/Word files
+        query = re.sub(r"\s*newer_than:\d+[dmy]\b", "", query).strip() + " newer_than:365d"
+        r2 = ctx.read("hr", "gmail_find_attachments", {"query": query, "max_messages": n})
+        if r2.ok and not r2.data["items"]:
+            query = "newer_than:365d"
+            r2 = ctx.read("hr", "gmail_find_attachments", {"query": query, "max_messages": n})
+        r = r2 if r2.ok else r
     if not r.ok:
         raise AgentError(f"Gmail: {r.error}")
     rows, seen = [], set()
@@ -570,8 +695,8 @@ def h_candidate_emails(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, A
         seen.add(a["message_id"])
         rows.append({"from": a["sender"], "subject": a["subject"], "date": a["date"], "file": a["filename"]})
     body = (f"{len(rows)} email(s) with a CV attached (newest first). Next: 'Shortlist 3 Python developers from the "
-            f"last {n} emails'.") if rows else (f"No applicant email with a PDF or Word CV was found (search: "
-                                               f"{pol['recruitment']['gmail_query']}).")
+            f"last {n} emails'.") if rows else (f"No applicant email with a PDF or Word CV was found (last search: "
+                                               f"{query}).")
     return {"cards": [table("Candidate emails", rows, ["from", "subject", "date", "file"], body, untrusted=True)]}
 
 
@@ -631,14 +756,19 @@ def h_email_candidates(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, A
 def _role(txt: str) -> str:
     m = re.search(r"\bfor (?:the |a |an )?([A-Za-z][A-Za-z +#/\-]{2,60}?)(?: role| position| job| vacancy| opening|"
                   r"[.?,]|$)", txt, re.I)
-    if not m:
-        r = P.ROLE_RE.search(re.sub(r"\b(best|top|suitable|strongest|good|one|two|three|five|\d+|my|last|from|"
-                                    r"give|me|fetch|find|get|show|list|select|pick|choose|shortlist|hire|the|a|an|e-?mails?|inbox|gmail|cvs?|resumes?|in|of|om|for|"
-                                    r"out)\b", " ", txt,
-                                    flags=re.I))
-        return re.sub(r"\s+", " ", r.group(1)).strip().title() if r else ""
-    r = m.group(1).strip()
-    return re.sub(r"^(?:cvs?|resumes?)\s+", "", r, flags=re.I)
+    r = P.ROLE_RE.search(re.sub(r"\b(best|top|suitable|strongest|good|any|want|need|i|one|two|three|four|five|six|seven|"
+                                r"eight|nine|ten|\d+|my|last|from|give|me|fetch|find|get|show|list|select|pick|choose|"
+                                r"shortlist|hire|the|a|an|e-?mails?|inbox|gmail|cvs?|resumes?|in|of|om|for|"
+                                r"out)\b", " ", txt, flags=re.I))
+    # "Select 1 Python Developer for a interview screening": the role is the developer, not "interview screening".
+    if m and (r is None or re.search(r"\b" + P.ROLE_NOUNS + r"s?\b", m.group(1), re.I)):
+        role = re.sub(r"^(?:cvs?|resumes?)\s+", "", m.group(1).strip(), flags=re.I)
+    elif r:
+        role = re.sub(r"\s+", " ", r.group(1)).strip().title()
+    else:
+        return ""
+    role = re.sub(r"\bdevs?\b", "Developer", role, flags=re.I)  # "python dev" -> "Python Developer"
+    return re.sub(r"\bDevelopers\b", "Developer", role)
 
 
 # ---------------------------------------------------------------------------- letters
@@ -828,7 +958,8 @@ def h_check_in(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, Any]:
     db = db_of(ctx)
     e = S.employee_for_user(db, actor(ctx))
     if e is None:
-        raise AgentError("Your sign-in email is not linked to an employee record. Ask HR to add you.")
+        raise AgentError(f"Your sign-in email ({ctx.user.email}) is not linked to an employee record, so there is no "
+                         "attendance or leave to record. Add yourself in HR > Employees with this email, then ask again.")
     row, what = S.check_in_out(db, e, ctx.now)
     body = (f"Checked in at {row.check_in}" + (" (late)." if row.status == "late" else ".")) if what == "check_in" \
         else f"Checked out at {row.check_out}. Checked in at {row.check_in}."
@@ -927,7 +1058,8 @@ def h_leave_apply(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, Any]:
     kind, rec, _ = find_person(ctx, txt, slots) if is_hr else (None, None, "")
     e = rec if kind == "employee" else S.employee_for_user(db, actor(ctx))
     if e is None:
-        raise AgentError("Your sign-in email is not linked to an employee record. Ask HR to add you.")
+        raise AgentError(f"Your sign-in email ({ctx.user.email}) is not linked to an employee record, so there is no "
+                         "attendance or leave to record. Add yourself in HR > Employees with this email, then ask again.")
     start = P.to_date(slots.get("start_date", ""), today(ctx))
     end = P.to_date(slots.get("end_date", ""), today(ctx)) or start
     if start is None:
@@ -987,7 +1119,8 @@ def h_leave_balance(ctx: Ctx, txt: str, slots: dict[str, str]) -> dict[str, Any]
         e = rec if kind == "employee" else None
     e = e or S.employee_for_user(db, actor(ctx))
     if e is None:
-        raise AgentError("Your sign-in email is not linked to an employee record. Ask HR to add you.")
+        raise AgentError(f"Your sign-in email ({ctx.user.email}) is not linked to an employee record, so there is no "
+                         "attendance or leave to record. Add yourself in HR > Employees with this email, then ask again.")
     bal = S.leave_balances(db, e, today(ctx).year)
     rows = [{"type": k, "entitled": v["entitled"], "taken": v["taken"], "remaining": v["remaining"]}
             for k, v in bal.items() if k != "unpaid" and (v["entitled"] or v["taken"])]

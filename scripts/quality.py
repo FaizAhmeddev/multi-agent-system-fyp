@@ -14,6 +14,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PY = sys.executable
 COVERAGE_MIN = 60
+# Advisories accepted after review, each with its reason. Re-check them whenever pip-audit runs: drop an
+# entry as soon as a fixed version exists and the pin is raised.
+#   orjson 3.10.6-3.13.0 (PYSEC-2026-4403..4406): no fixed release yet. AgentsMind never calls orjson: it is
+#   installed only because langgraph-sdk (unused, pulled in by langgraph) requires it, and FastAPI merely
+#   imports it for ORJSONResponse, which AgentsMind does not use. Checked 2026-12-11.
+ACCEPTED_ADVISORIES = ["PYSEC-2026-4403", "PYSEC-2026-4404", "PYSEC-2026-4405", "PYSEC-2026-4406"]
 
 
 def run(label: str, cmd: list[str]) -> bool:
@@ -35,7 +41,9 @@ def main() -> int:
     }
     if not fast:
         results["pip-audit"] = run("pip-audit (installed packages)", [PY, "-m", "pip_audit", "--progress-spinner", "off",
-                                                                     "--skip-editable"])
+                                                                     "--skip-editable",
+                                                                     *(a for v in ACCEPTED_ADVISORIES
+                                                                       for a in ("--ignore-vuln", v))])
     print("\nQUALITY:", ", ".join(f"{k}={'ok' if v else 'FAIL'}" for k, v in results.items()))
     return 0 if all(results.values()) else 1
 
